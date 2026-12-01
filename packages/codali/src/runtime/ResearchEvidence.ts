@@ -208,7 +208,16 @@ const SEARCH_FILLER = new Set(["announced", "announcement", "announces", "press"
   "update", "updates", "page", "website", "web", "pdf", "statement", "online", "info", "information", "details"]);
 const queryTerms = (query: string): Set<string> => new Set((query.replace(/\b(?:site|inurl|intitle|intext|filetype):\S+/giu, " ").toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? [])
   .filter(term => !QUERY_STOPWORDS.has(term) && !SEARCH_FILLER.has(term))
-  .map(term => term.length > 3 && term.endsWith("s") && !term.endsWith("ss") ? term.slice(0, -1) : term));
+  .map(queryStem));
+/** One word form for inflections ("approval"/"approved", "dates"/"date",
+ * "signatories"/"signatory"): one common suffix is removed when at least four
+ * letters remain. Numbers stay whole. */
+const QUERY_SUFFIXES = ["ations", "ation", "ments", "ment", "ings", "ing", "ies", "ied", "als", "al", "ed", "es", "s", "y", "e"];
+const queryStem = (term: string): string => {
+  if (/\d/u.test(term) || term.endsWith("ss")) return term;
+  const suffix = QUERY_SUFFIXES.find(ending => term.endsWith(ending) && term.length - ending.length >= 4);
+  return suffix ? term.slice(0, -suffix.length) : term;
+};
 
 /** Whether two web searches ask for the same thing in other words: the same
  * content words (at least three) once filler ("announced", "press release"),

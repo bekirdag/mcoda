@@ -2560,8 +2560,9 @@ test("requested items a draft silently leaves out go back to research, and the a
   assert.equal(pushes.length, 2);
   assert.equal(pushes[0].data.openPoints, 0); assert.equal(pushes[0].data.itemsOpen, 2); assert.equal(pushes[1].data.itemsOpen, 1);
   assert.match(answer.content, /dismissed on 2 September 2026/);
-  // The one item never researched gets an honest line instead of silence.
-  assert.match(answer.content, /Requested points this answer does not settle:\n- The date the seagrass monitoring report is due: not answered; it was not researched in the time available\.$/);
+  // The one item no search matched gets an honest line instead of silence.
+  assert.match(answer.content, /Requested points this answer does not settle:\n- The date the seagrass monitoring report is due: not answered; the research in this session did not settle it\.$/);
+  // Other items were searched in this session, so the note does not claim this one was never researched.
   assert.doesNotMatch(answer.content, /appealed: not answered|issued the dredging permit: not answered/);
   const coverage = events.find(event => event.type === "research_item_coverage")!;
   assert.deepEqual([coverage.data.items, coverage.data.answered, coverage.data.absent], [4, 3, 1]);

@@ -146,6 +146,7 @@ test("searches for different sub-questions of one topic are different searches",
   // Rewordings stay one search: filler words, quotes, site: and plurals.
   assert.equal(sameSearch(`${topic} recipients`, `"${topic}" recipient announced official press release`), true);
   assert.equal(sameSearch(`${topic} recipients`, `${topic} recipients site:cinea.example.eu`), true);
+  assert.equal(sameSearch("Norrland corridor funding approval date", "Norrland corridor funding approved dates announcement"), true);
 });
 
 test("only passages that are no longer in the conversation are repeated to the model", async () => {
