@@ -171,3 +171,20 @@ test("a run that names the delivered quantity backs it only with the same sign",
   const unnamed = numericProvenance('{"bridgeVoltage": 3.1736}', prompt, [code(1, "-3.1736\n")]);
   assert.equal(unnamed.unbacked.length + unnamed.conflicts.length, 0);
 });
+
+test("a magnitude whose direction the answer states in words agrees with a signed printed value", () => {
+  // Fresh variant: a cache resize printed as signed deltas, described in prose.
+  const prompt = "Compute how hit rate and p95 latency change when the cache shrinks from 64 GB to 48 GB.";
+  const runs = [code(1, "hit rate delta = -3.42\nlatency delta = 7.85\n")];
+  for (const answer of ["Hit rate delta is 3.42 points lower; latency delta is 7.85 ms higher.", "Hit rate delta: 3.42 (a drop). Latency delta: 7.85.", "hit rate delta = 3.42, i.e. the hit rate falls; latency delta = 7.85"]) {
+    assert.deepEqual(numericProvenance(answer, prompt, runs).conflicts, [], answer);
+    assert.deepEqual(compareCrossCheck(answer, prompt, runs).disagreed, [], answer);
+  }
+  assert.deepEqual(compareCrossCheck('{"hitRateDrop": 3.42}', prompt, [code(2, "hit rate drop = -3.42")]).disagreed, []);
+  // Without direction words the sign is the number's: still a conflict and a disagreement.
+  const wrong = "Hit rate delta: 3.42; latency delta: 7.85.";
+  assert.deepEqual(numericProvenance(wrong, prompt, runs).conflicts.map(item => item.key), ["Hit rate delta"]);
+  assert.deepEqual(compareCrossCheck(wrong, prompt, runs).disagreed.map(item => item.field), ["Hit rate delta"]);
+  // Words in another clause do not carry this value's sign.
+  assert.deepEqual(compareCrossCheck("Latency rises. Hit rate delta: 3.42", prompt, runs).disagreed.map(item => item.field), ["Hit rate delta"]);
+});

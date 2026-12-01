@@ -12,7 +12,22 @@
 export type EvidenceKind = "code" | "calculation";
 /** One successful execution: a program's printed or returned output (code) or a calculator/solver receipt (calculation). */
 export interface ExecutedResult { seq: number; tool: string; kind: EvidenceKind; text: string; }
-export interface AnswerValue { path: string; key?: string; token: string; value: number; /** A unit stated with the value (%, ms, min, h, s, d), which permits unit factors for whole numbers. */ unit?: string; }
+export interface AnswerValue { path: string; key?: string; token: string; value: number; /** A unit stated with the value (%, ms, min, h, s, d), which permits unit factors for whole numbers. */ unit?: string;
+  /** The answer states the direction in words next to the value ("falls by 1.86", "loss_kw"), so its sign is carried by the words, not the number. */
+  signInWords?: boolean; }
+
+/** Words that state a change's or difference's direction: "falls by 1.86" is
+ * the printed delta = -1.86 written as a magnitude. */
+const DIRECTION_WORDS = /\b(?:fall(?:s|ing|en)?|fell|drop(?:s|ped|ping)?|decreas\w*|declin\w*|reduc\w*|los(?:s|ses|e|es|ing|t)|below|lower|less|fewer|down|shrink\w*|shrank|deficit|shortfall|negative|rise[sn]?|rising|rose|increas\w*|grow(?:s|n|ing)?|grew|gain\w*|above|higher|up by|surplus|exceed\w*)\b/i;
+/** Direction words in a value's own clause: the few words before and after it, not past a sentence or clause break. */
+const directionNear = (text: string, start: number, end: number): boolean => {
+  // "i.e." and "e.g." do not end the clause.
+  text = text.replace(/\b(?:i\.e|e\.g|approx|cf|vs)\./giu, match => match.replace(/\./gu, " "));
+  const before = text.slice(Math.max(0, start - 48), start).split(/[;\n]|[.!?](?:\s|$)/u).at(-1) ?? "";
+  const after = text.slice(end, end + 48).split(/[;\n]|[.!?](?:\s|$)/u)[0] ?? "";
+  return DIRECTION_WORDS.test(before) || DIRECTION_WORDS.test(after);
+};
+const directionKey = (key?: string): boolean => !!key && DIRECTION_WORDS.test(key.replace(/([a-z])([A-Z])/g, "$1 $2").replace(/[_-]+/g, " "));
 export interface Backing { kind: EvidenceKind | "input"; seq?: number; tool?: string; }
 export interface ReceiptConflict { key: string; drafted: string; runs: Array<{ seq: number; tool: string; value: number }>; latestDisagrees: boolean; }
 
@@ -131,9 +146,10 @@ export const answerValues = (reply: string, prompt = ""): { json: boolean; value
       const values: AnswerValue[] = [];
       const walk = (value: unknown, path: string, key: string | undefined) => {
         const unit = keyUnit(key);
-        if (typeof value === "number") values.push({ path, key, token: String(value), value, unit });
-        else if (typeof value === "string" && value.startsWith(TOKEN_MARK)) { const token = value.slice(TOKEN_MARK.length); values.push({ path, key, token, value: Number(token), unit }); }
-        else if (typeof value === "string" && new RegExp(`^${NUMBER_SOURCE}\\s*(?:${UNIT_SOURCE})?$`, "i").test(value.trim())) { const token = value.trim().match(NUMBER)![0]; values.push({ path, key, token, value: Number(token), unit: unit ?? textUnit(value.trim().slice(token.length)) }); }
+        const signInWords = directionKey(key) ? { signInWords: true } : {};
+        if (typeof value === "number") values.push({ path, key, token: String(value), value, unit, ...signInWords });
+        else if (typeof value === "string" && value.startsWith(TOKEN_MARK)) { const token = value.slice(TOKEN_MARK.length); values.push({ path, key, token, value: Number(token), unit, ...signInWords }); }
+        else if (typeof value === "string" && new RegExp(`^${NUMBER_SOURCE}\\s*(?:${UNIT_SOURCE})?$`, "i").test(value.trim())) { const token = value.trim().match(NUMBER)![0]; values.push({ path, key, token, value: Number(token), unit: unit ?? textUnit(value.trim().slice(token.length)), ...signInWords }); }
         else if (Array.isArray(value)) value.forEach((item, index) => walk(item, `${path}[${index}]`, key));
         else if (value && typeof value === "object") for (const [k, v] of Object.entries(value)) walk(v, path ? `${path}.${k}` : k, k);
       };
@@ -148,7 +164,10 @@ export const answerValues = (reply: string, prompt = ""): { json: boolean; value
   for (const match of text.matchAll(pattern)) {
     const token = match[2], value = Number(token);
     if (!Number.isFinite(value) || inputs.has(value)) continue;
-    values.push({ path: `#${values.length}`, key: match[1]?.trim() || undefined, token, value, unit: match[3] ? textUnit(match[3]) : undefined });
+    const key = match[1]?.trim() || undefined;
+    // A negative number carries its own sign; a magnitude may carry it in words.
+    const signInWords = value >= 0 && (directionKey(key) || directionNear(text, match.index!, match.index! + match[0].length));
+    values.push({ path: `#${values.length}`, key, token, value, unit: match[3] ? textUnit(match[3]) : undefined, ...(signInWords ? { signInWords: true } : {}) });
   }
   return { json: false, values };
 };
@@ -182,8 +201,9 @@ export const receiptConflicts = (values: AnswerValue[], results: ExecutedResult[
     if (!runs.length) continue;
     const latest = runs.at(-1)!;
     // A run that names the quantity backs it with its sign: a printed v = -1.86
-    // is not support for a delivered 1.86 of the same name.
-    const latestDisagrees = !matches(item.token, item.value, latest.value) || oppositeSigns(item.value, latest.value);
+    // is not support for a delivered 1.86 of the same name, unless the answer
+    // states the direction in words ("v is 1.86 lower").
+    const latestDisagrees = !matches(item.token, item.value, latest.value) || oppositeSigns(item.value, latest.value) && !item.signInWords;
     const runsDisagree = runs.some(run => !matches(item.token, latest.value, run.value));
     if (latestDisagrees && backingOf(item, results.filter(result => result.seq > latest.seq)) === undefined || runsDisagree) {
       conflicts.push({ key: item.key, drafted: item.token, runs: runs.slice(-4), latestDisagrees });
@@ -235,10 +255,11 @@ const STDERR_SUFFIXES = ["stderr", "se", "sem", "standarderror", "stderror"];
  * sign change is not. */
 const crossAgrees = (item: AnswerValue, checked: number, stderr?: number): boolean => DERIVATIONS.some(factor => {
   const candidate = checked * factor;
-  if (oppositeSigns(candidate, item.value)) return false;
+  if (oppositeSigns(candidate, item.value) && !item.signInWords) return false;
   const allowed = Math.max(tolerance(item.token, item.value), 1e-4 * Math.max(Math.abs(candidate), Math.abs(item.value)),
     stderr !== undefined && Number.isFinite(stderr) ? 4 * Math.abs(stderr * factor) : 0);
-  return Math.abs(candidate - item.value) <= allowed;
+  // With the direction in words the answer states a magnitude.
+  return (item.signInWords ? Math.abs(Math.abs(candidate) - Math.abs(item.value)) : Math.abs(candidate - item.value)) <= allowed;
 });
 /** Compare an answer with the named values the check runs printed (latest per name). */
 export const compareCrossCheck = (reply: string, prompt: string, checks: ExecutedResult[]): CrossCheckReport => {
