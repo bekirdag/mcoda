@@ -123,3 +123,100 @@ test("the evidence report names each page read with one short excerpt, never a l
   assert.doesNotMatch(report, /Background paragraph|press office|tiny/);
   assert.equal(evidenceReport([{ source: "calculate", tool: "calculate", passage: "{\"result\":38}" }], "q", "r"), undefined);
 });
+
+test("gaps written as bullets, bold labels, tables or status headers are open points", async () => {
+  const { openResearchPoints } = await import("../ResearchEvidence.js");
+  // Four ways a draft marks an unanswered item; none uses the older wordings.
+  const draft = `### Glacier monitoring network
+- Station count in 2025: 41 stations (network report).
+- Funding round result: **Not yet established from the agency's own pages.**
+- **Board chair:** pending verification
+- The 2026 field calendar was found in search, not yet opened.
+- I have not retrieved the annual report for 2024.
+
+| Item | Status |
+|---|---|
+| Data licence | CC BY 4.0 |
+| Calibration audit date | Not yet retrieved |
+
+MISSING: the name of the lead contractor.
+Pending confirmation of the second site.`;
+  const open = openResearchPoints(draft, 20);
+  for (const expected of [/Funding round result/, /Board chair/, /2026 field calendar/, /annual report for 2024/, /Calibration audit date/, /lead contractor/, /second site/]) {
+    assert.ok(open.some(point => expected.test(point)), `${expected} in ${JSON.stringify(open)}`);
+  }
+  assert.ok(!open.some(point => /41 stations|CC BY/.test(point)));
+  // Facts about the world that use similar words stay settled.
+  for (const finished of ["A date for the hearing has not been set by the court.", "The bridge opened on 3 May 2025; the toll is still pending before the council.", "Status: in force since 1 July 2024."]) {
+    assert.deepEqual(openResearchPoints(finished), [], finished);
+  }
+});
+
+test("the items a request asks for come from its structure, not from a fixed wording", async () => {
+  const { requestedItems } = await import("../ResearchEvidence.js");
+  const numbered = requestedItems(`Look into the canal lock modernisation programme and answer with sources:
+1. The date the basin authority approved phase two.
+2. Which contractor holds the gate replacement contract; its contract value.
+3. Whether the night-navigation ban is still in force.
+   Note any exemptions.
+4. The next public consultation meeting.
+Keep it under 600 words and cite primary sources.`);
+  assert.deepEqual(numbered.map(item => item.text), ["The date the basin authority approved phase two", "Which contractor holds the gate replacement contract", "its contract value",
+    "Whether the night-navigation ban is still in force. Note any exemptions", "The next public consultation meeting"]);
+  assert.deepEqual(numbered.map(item => item.timed), [true, false, false, true, true]);
+  const inline = requestedItems("For the 2027 regional hospital merger, give (a) the regulator's clearance date, (b) the name of the merged trust, (c) the number of beds and (d) whether the maternity unit closes.");
+  assert.deepEqual(inline.map(item => item.text), ["the regulator's clearance date", "the name of the merged trust", "the number of beds", "whether the maternity unit closes"]);
+  const series = requestedItems("For the coastal wind farm, state the grid connection date, the turbine supplier, the installed capacity and whether the export cable was delayed.");
+  assert.equal(series.length, 4);
+  const nested = requestedItems("Find these:\n- Licences by each regulator:\n  - Norway licence date\n  - Iceland licence date\n- The appeal outcome\n- Use a table.");
+  assert.deepEqual(nested.map(item => item.text), ["Licences by each regulator: Norway licence date", "Licences by each regulator: Iceland licence date", "The appeal outcome"]);
+  const questions = requestedItems("When did the cable car reopen? Who runs it now? What does a return ticket cost?");
+  assert.equal(questions.length, 3);
+  // A single question is not tracked item by item.
+  assert.deepEqual(requestedItems("Research the treaty and give the date it entered into force."), []);
+});
+
+test("each requested item is answered, unsupported, admitted or absent, judged against the pages read", async () => {
+  const { requestedItems, researchLedger, coverageNote, unreadCitations, ledgerGuidance } = await import("../ResearchEvidence.js");
+  const request = `Research the mountain railway concession:
+1. The date the ministry renewed the concession.
+2. The operator's name.
+3. Whether the summit extension has been approved.
+4. The annual passenger count for 2025.
+5. The next fare review date.`;
+  const items = requestedItems(request);
+  assert.equal(items.length, 5);
+  const packets = [
+    { source: "https://ministry.example/decisions/2026-14", tool: "browser_open", passage: "Decision 2026/14: the concession was renewed on 9 March 2026 for Alpbahn Holding AG for twenty years." },
+    { source: "docdex_web_research", tool: "docdex_web_research", query: "mountain railway passengers 2025",
+      passage: JSON.stringify({ pages: [{ url: "https://stats.example/rail/2025", content: "Mountain railways carried 412,500 passengers in 2025, up from 398,000." }],
+        discoveries: [{ url: "https://planning.example/summit-extension", title: "Summit extension decision", visited: false }] }) },
+  ];
+  const draft = `## Concession
+- Renewed on 9 March 2026 (https://ministry.example/decisions/2026-14).
+- Operator: Alpbahn Holding AG.
+- Summit extension: approved by the planning board (https://planning.example/summit-extension).
+- Passenger count 2025: 412,500.`;
+  const ledger = researchLedger(items, { answer: draft, packets, attempts: [{ query: "mountain railway fare review" }], request });
+  assert.deepEqual(ledger.map(entry => entry.state), ["answered", "answered", "unsupported", "answered", "absent"]);
+  assert.deepEqual(ledger[4].attempts, ['"mountain railway fare review"']);
+  // The extension link was only listed by a search, never opened.
+  const seen = new Set(["planning.example/summit-extension", "ministry.example/decisions/2026-14"]);
+  assert.deepEqual(unreadCitations(draft, seen, new Set(["ministry.example/decisions/2026-14"])), ["https://planning.example/summit-extension"]);
+  const note = coverageNote(ledger)!;
+  assert.match(note, /The next fare review date: not answered; the sources found for it \(checked: "mountain railway fare review"\) did not settle it/);
+  assert.match(note, /Whether the summit extension has been approved: the status or date given above was not read on a source page/);
+  assert.doesNotMatch(note, /operator|passenger/i);
+  const guidance = ledgerGuidance(ledger, ["https://planning.example/summit-extension"])!;
+  assert.match(guidance, /^5 items requested, 3 settled\./);
+  assert.ok(guidance.indexOf("The next fare review date") < guidance.indexOf("summit extension"));
+  assert.match(guidance, /Cited but never opened[\s\S]*planning\.example\/summit-extension/);
+  // A gap the answer admits in a label is open even though its line has a link.
+  const admitted = researchLedger(items, { answer: `${draft}\n- Next fare review: not yet established from the ministry's pages.`, packets, request });
+  assert.equal(admitted[4].state, "admitted");
+  // Before any answer: what was searched for, and what not.
+  const before = researchLedger(items, { packets, attempts: [{ query: "railway concession renewal ministry" }, { url: "https://stats.example/rail/passenger-count-2025" }], request });
+  assert.deepEqual(before.map(entry => entry.state), ["researched", "unresearched", "unresearched", "researched", "unresearched"]);
+  // Settled items leave nothing to note.
+  assert.equal(coverageNote(ledger.filter(entry => entry.state === "answered")), undefined);
+});
