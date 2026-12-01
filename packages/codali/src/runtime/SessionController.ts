@@ -702,7 +702,9 @@ export class SessionController {
       const budgetUpdated = receipts.length > 0 && !!totals && totals.modelCalls === this.usage.modelCalls && totals.embeddingCalls === (this.usage.embeddingCalls ?? 0);
       // Incomplete legacy ledgers cannot justify changing a shared budget. New
       // reservations and settlements carry their snapshot in the same event.
-      const next = budgetUpdated ? { ...this.usage, ...totals! } : this.usage;
+      // The budget keeps charging reservations whose outcome is unknown; only the report separates them.
+      const { unverifiedTokens: unknownOutcome, ...settledTotals } = totals ?? { unverifiedTokens: 0 };
+      const next = budgetUpdated ? { ...this.usage, ...settledTotals, tokens: totals!.tokens + unknownOutcome } : this.usage;
       const summary = { attempted: Math.min(candidates.length, 16), confirmed: receipts.length, unresolved,
         remaining: Math.max(0, candidates.length - 16), budgetUpdated };
       if (receipts.length) {
