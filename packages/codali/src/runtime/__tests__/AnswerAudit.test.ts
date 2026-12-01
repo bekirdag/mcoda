@@ -110,11 +110,15 @@ test("confirmed figures are protected unless an input they use was flagged", () 
   assert.deepEqual(guarded.map(figure => figure.stated), [2.592, 233.28], "1,400 is flagged (233.28 x 5 = 1,166.4), so it is not protected");
   assert.match(editChangesProtected({ find: "90 days need 233.28 GB", replace: "90 days need 466.56 GB" }, guarded)!, /confirmed_figure/);
   assert.equal(editChangesProtected({ find: "1,400 GB in all", replace: "1,166 GB in all" }, guarded), undefined);
-  const after = checkAnswer(JSON.stringify({ figures: [{ claim: "archive 1,250 GB", expression: "233.28 * 5", stated: 1250 }] }), draft, "");
-  const failures = introducedFailures(after, draft, check);
-  assert.deepEqual(failures.values, [1250]);
-  const edit = { find: "1,400 GB in all", replace: "1,250 GB in all" };
-  assert.deepEqual(editsToRevert([edit, { find: "Ingest", replace: "Ingestion" }], failures, after), [edit]);
+  // .48: an edit is undone only when it moved the figure away from the calculator (1,400 -> 1,750 against 1,166.4).
+  const after = checkAnswer(JSON.stringify({ figures: [{ claim: "archive 1,750 GB", expression: "233.28 * 5", stated: 1750 }] }), draft, "");
+  const edit = { find: "1,400 GB in all", replace: "1,750 GB in all" };
+  const failures = introducedFailures(after, draft, check, [edit, { find: "Ingest", replace: "Ingestion" }]);
+  assert.deepEqual(failures.values, [1750]);
+  assert.deepEqual(editsToRevert([edit, { find: "Ingest", replace: "Ingestion" }], failures), [edit]);
+  // 1,400 -> 1,250 moved it towards 1,166.4: still open, but not a regression to undo.
+  const closer = checkAnswer(JSON.stringify({ figures: [{ claim: "archive 1,250 GB", expression: "233.28 * 5", stated: 1250 }] }), draft, "");
+  assert.deepEqual(introducedFailures(closer, draft, check, [{ find: "1,400 GB in all", replace: "1,250 GB in all" }]).revert, []);
 });
 
 test("research evidence selection includes the passages of the pages the draft cites", () => {

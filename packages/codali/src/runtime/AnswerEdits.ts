@@ -10,21 +10,60 @@ export interface AppliedEdits { text: string; applied: AnswerEdit[]; skipped: Ar
 
 export const EDIT_FORMAT_RULE = `Return only JSON: {"edits":[{"find":"...","replace":"...","reason":"..."}]}. Each "find" is a passage copied character for character from the draft, long enough to occur only once (a sentence, a table row or a heading line), and an edit never changes a link address or inline code unless that is the defect, in which case its find includes the whole link; "replace" is the text that goes in its place, in the draft's own format; "reason" names the defect in a few words. Correct every place a changed value or claim is used, each with its own edit. To add text, find the sentence or line it follows and replace it with that line plus the addition. To delete text, replace it with "". Do not edit passages that are correct and do not restate the draft. Return {"edits":[]} when there is no demonstrable defect.`;
 
+/** The complete JSON objects that are direct elements of the array opening at
+ * `open`, read one by one, so a reply that lost its closing brackets, was cut
+ * inside its last element or has text after the list still yields every edit
+ * that was written out in full. */
+const completeElements = (body: string, open: number): unknown[] => {
+  const items: unknown[] = [];
+  let depth = 0, start = -1, inString = false, escaped = false;
+  for (let index = open + 1; index < body.length; index++) {
+    const char = body[index];
+    if (inString) { if (escaped) escaped = false; else if (char === "\\") escaped = true; else if (char === '"') inString = false; continue; }
+    if (char === '"') inString = true;
+    else if (char === "{" || char === "[") { if (depth++ === 0 && char === "{") start = index; }
+    else if (char === "}" || char === "]") {
+      if (depth === 0) break; // the list itself closed
+      if (--depth === 0 && start >= 0 && char === "}") {
+        try { items.push(JSON.parse(body.slice(start, index + 1))); } catch { /* a malformed element is skipped */ }
+        start = -1;
+      }
+    }
+  }
+  return items;
+};
+
 /** The edits in an audit reply, or undefined when the reply is not an edit list
- * (then it is read as a full rewritten answer). */
-export function parseAnswerEdits(text: string): AnswerEdit[] | undefined {
+ * (then it is read as a full rewritten answer). `recovered` is set when the
+ * reply was not valid JSON as a whole and its complete edits were read one by
+ * one: in cycle 8 a reply that only lacked its final "}" discarded six correct
+ * edits. */
+export function parseAnswerEditList(text: string): { edits: AnswerEdit[]; recovered: boolean } | undefined {
   const body = text.trim().replace(/^```(?:json)?\s*/u, "").replace(/\s*```$/u, "");
   if (!/^\{\s*"edits"\s*:/u.test(body)) return undefined;
-  let data: unknown;
-  try { data = JSON.parse(body); } catch { return undefined; }
-  const list = data && typeof data === "object" ? (data as { edits?: unknown }).edits : undefined;
+  let list: unknown, recovered = false;
+  try {
+    const data: unknown = JSON.parse(body);
+    list = data && typeof data === "object" ? (data as { edits?: unknown }).edits : undefined;
+  } catch {
+    const open = /^\{\s*"edits"\s*:\s*\[/u.exec(body);
+    if (!open) return undefined;
+    list = completeElements(body, open[0].length - 1); recovered = true;
+  }
   if (!Array.isArray(list)) return undefined;
-  return list.flatMap(item => {
+  const edits = list.flatMap(item => {
     if (!item || typeof item !== "object") return [];
     const { find, replace, reason } = item as Record<string, unknown>;
     if (typeof find !== "string" || !find.trim() || typeof replace !== "string" || find === replace) return [];
     return [{ find, replace, ...(typeof reason === "string" ? { reason: reason.slice(0, 300) } : {}) }];
   }).slice(0, 200);
+  // A reply cut before its first complete edit is not an edit list.
+  if (recovered && !edits.length) return undefined;
+  return { edits, recovered };
+}
+
+export function parseAnswerEdits(text: string): AnswerEdit[] | undefined {
+  return parseAnswerEditList(text)?.edits;
 }
 
 const escape = (text: string): string => text.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&");
@@ -41,11 +80,27 @@ const maskedSpans = (text: string): Array<[number, number]> => {
   }
   return spans;
 };
-const occurrences = (text: string, find: string): Array<[number, number]> => {
+/** Typographic variants a model does not reproduce when it copies a passage:
+ * dashes and non-breaking hyphens (U+2010-2015, U+2212), non-breaking and
+ * thin spaces, curly quotes and primes. Each maps to one ASCII character of the
+ * same UTF-16 length, so a position in the folded text is the same position in
+ * the original and the edit replaces the original characters. */
+const TYPOGRAPHIC = /[\u2010-\u2015\u2212\u2043\u00a0\u2002-\u200a\u202f\u205f\u2018\u2019\u201a\u201b\u2032\u201c\u201d\u201e\u201f\u2033]/gu;
+const foldTypography = (text: string): string => text.replace(TYPOGRAPHIC, char =>
+  /[\u2010-\u2015\u2212\u2043]/u.test(char) ? "-" : /[\u2018\u2019\u201a\u201b\u2032]/u.test(char) ? "'" : /[\u201c\u201d\u201e\u201f\u2033]/u.test(char) ? '"' : " ");
+const matchesOf = (text: string, find: string): Array<[number, number]> => {
   const found: Array<[number, number]> = [];
   for (let at = text.indexOf(find); at >= 0; at = text.indexOf(find, at + 1)) found.push([at, at + find.length]);
   if (found.length) return found;
   return [...text.matchAll(loosePattern(find))].map(match => [match.index!, match.index! + match[0].length] as [number, number]);
+};
+/** Where a passage occurs: exactly, with whitespace runs matched loosely, or
+ * else with typography folded on both sides (in cycle 8 a draft written with
+ * U+2011 hyphens lost 8 of 13 edits whose finds used "-"). */
+const occurrences = (text: string, find: string): Array<[number, number]> => {
+  const found = matchesOf(text, find);
+  if (found.length || !find.trim()) return found;
+  return matchesOf(foldTypography(text), foldTypography(find));
 };
 const headingLines = (text: string): string[] => text.match(/^ {0,3}(?:#{1,6}[ \t]+\S.*|\*\*[^*\n]{2,120}\*\*:?[ \t]*)$/gmu) ?? [];
 /** A heading's kind: its level ("#", "##", ...) or "bold" for a bold-only line. */
