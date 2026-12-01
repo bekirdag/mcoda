@@ -40,6 +40,15 @@ test("math.js solves an independent linear system and reports numerical semantic
   assert.equal((await run("numerical_calculate", { operation: "evaluate", args: ["process.env"] })).ok, false);
 });
 
+test("a numerical call with the wrong argument list is told the shape the operation takes", options, async () => {
+  // Fresh variant (cycle 8 WP-E): the rows of a 3x3 system passed as separate args.
+  const rows = await run("numerical_calculate", { operation: "lusolve", args: [[4, -1, 0], [-1, 4, -1], [0, -1, 4]] });
+  assert.equal(rows.ok, false);
+  assert.match(rows.error!.message, /lusolve takes args: \[A, b\], A the square coefficient matrix as an array of rows and b the right-hand-side vector/);
+  assert.match((await run("numerical_calculate", { operation: "cross", args: [[1, 0, 0]] })).error!.message, /cross takes args: \[x, y\]/);
+  assert.deepEqual((await data("numerical_calculate", { operation: "lusolve", args: [[[4, -1], [-1, 4]], [3, 3]] })).result, [[1], [1]]);
+});
+
 test("Ajv detects actual invalid data, does not coerce and rejects remote refs", options, async () => {
   const schema = { type: "object", properties: { age: { type: "integer", minimum: 0 } }, required: ["age"], additionalProperties: false };
   assert.equal((await data("validate_json", { schema, data: { age: 8 } })).valid, true);
