@@ -33,7 +33,8 @@ test('receipt must bind the exact immutable attempt, event stream and unsettled 
 test('unreported embedding usage remains estimated after a model receipt is settled', () => {
   const withEmbedding = [...events, { type: 'embedding_intent', data: { id: 'embedding', estimatedTokens: 40 } }];
   const usage = reconciledBenchmarkUsage({ ...result, usage: { ...result.usage, modelCalls: 3 } }, withEmbedding, 'events', [receipt]);
-  assert.equal(usage.tokens, 70); assert.equal(usage.estimated, true); assert.equal(usage.embeddingCalls, 1);
+  // .48: an unsettled reservation is reported apart from the tokens used.
+  assert.equal(usage.tokens, 30); assert.equal(usage.unverifiedTokens, 40); assert.equal(usage.estimated, true); assert.equal(usage.embeddingCalls, 1);
   assert.deepEqual(usage.pendingReservations, ['embedding']);
 });
 

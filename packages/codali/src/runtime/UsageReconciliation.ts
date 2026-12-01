@@ -6,6 +6,9 @@ export interface UsageAccount {
   id: string; kind: "model" | "embedding"; configHash?: string; clientRequestId?: string;
   modelId?: string; counted: boolean; reserve?: number; usage?: ProviderUsage;
   reconciled?: boolean;
+  /** The call completed and `reserve` holds the service's (unverified) size of
+   * it, not a reservation of a call whose outcome is unknown. */
+  settled?: boolean;
 }
 const valid = (value: unknown): value is number => Number.isSafeInteger(value) && (value as number) >= 0;
 
@@ -35,7 +38,7 @@ export function usageAccounts(events: UsageEvent[]): Map<string, UsageAccount> {
         if (data.status === "not_dispatched") account.counted = false;
         const usage = data.usage as (ProviderUsage & { estimated?: boolean }) | undefined;
         if (usage?.estimated === false && verifiedTokenUsage(usage)) account.usage = usage;
-        else if (valid(usage?.totalTokens)) account.reserve = usage.totalTokens;
+        else if (valid(usage?.totalTokens)) { account.reserve = usage.totalTokens; account.settled = true; }
         else if (valid(data.reservedTokens)) account.reserve = data.reservedTokens;
       }
       if (type === "embedding_receipt" && valid(data.reportedTokens)) account.usage = { inputTokens: data.reportedTokens, outputTokens: 0, totalTokens: data.reportedTokens };
@@ -44,16 +47,23 @@ export function usageAccounts(events: UsageEvent[]): Map<string, UsageAccount> {
   return accounts;
 }
 
+/** Usage by account. `tokens` is what calls are known or estimated to have
+ * used; `unverifiedTokens` are the reservations of calls whose outcome is
+ * unknown (a gateway 504, a lost connection, a call still pending), reported
+ * apart: in cycle 8 one 504 reservation of 71,751 tokens made a 37,818-token
+ * attempt report 109,569. A budget that must stay conservative charges both
+ * (see SessionController.reconcileUsage). */
 export function accountedUsage(accounts: Iterable<UsageAccount>): {
   modelCalls: number; tokens: number; inputTokens: number; outputTokens: number;
-  embeddingCalls: number; embeddingTokens: number; estimated: boolean;
+  embeddingCalls: number; embeddingTokens: number; estimated: boolean; unverifiedTokens: number;
 } | undefined {
-  const total = { modelCalls: 0, tokens: 0, inputTokens: 0, outputTokens: 0, embeddingCalls: 0, embeddingTokens: 0, estimated: false };
+  const total = { modelCalls: 0, tokens: 0, inputTokens: 0, outputTokens: 0, embeddingCalls: 0, embeddingTokens: 0, estimated: false, unverifiedTokens: 0 };
   for (const account of accounts) {
     if (!account.counted) continue;
     const reported = verifiedTokenUsage(account.usage); const tokens = reported?.total ?? account.reserve;
     if (tokens === undefined) return undefined;
-    total.modelCalls++; total.tokens += tokens; total.inputTokens += reported?.input ?? 0; total.outputTokens += reported?.output ?? 0;
+    total.modelCalls++; total.inputTokens += reported?.input ?? 0; total.outputTokens += reported?.output ?? 0;
+    if (reported || account.settled) total.tokens += tokens; else total.unverifiedTokens += tokens;
     total.estimated ||= !reported;
     if (account.kind === "embedding") { total.embeddingCalls++; total.embeddingTokens += reported?.total ?? 0; }
   }

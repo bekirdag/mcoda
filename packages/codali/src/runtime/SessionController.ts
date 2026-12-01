@@ -49,9 +49,9 @@ import { ProgressTracker } from "./ProgressTracker.js";
 import { accountedUsage, usageAccounts } from "./UsageReconciliation.js";
 import { ToolRegistry, toolDescriptorFor } from "../tools/ToolRegistry.js";
 import { createCalculatorTool } from "../tools/calculation/CalculatorTool.js";
-import { checkAnswer, FIGURE_EXTRACTION_PROMPT, numberValues, type AnswerCheck } from "./FigureCheck.js";
-import { droppedProtected, editChangesProtected, editsToRevert, flaggedFigures, introducedFailures, openIssues, protectedFigures, stillProtected } from "./AuditGuards.js";
-import { applyAnswerEdits, EDIT_FORMAT_RULE, endsInsideMarkup, parseAnswerEdits, structureLoss, type AnswerEdit } from "./AnswerEdits.js";
+import { checkAnswer, FIGURE_EXTRACTION_PROMPT, numberValues, RECHECK_FOCUS_NOTE, type AnswerCheck } from "./FigureCheck.js";
+import { carryForward, droppedProtected, editChangesProtected, editsToRevert, flaggedFigures, introducedFailures, openIssues, protectedFigures, stillProtected, withoutReverted } from "./AuditGuards.js";
+import { applyAnswerEdits, EDIT_FORMAT_RULE, endsInsideMarkup, parseAnswerEditList, structureLoss, type AnswerEdit } from "./AnswerEdits.js";
 import { createDeterministicTools } from "../tools/deterministic/DeterministicTools.js";
 import { createDocumentTools } from "../tools/documents/DocumentTools.js";
 import { completeTestFiles, createVitestTool } from "../tools/verification/VitestTool.js";
@@ -710,7 +710,9 @@ export class SessionController {
       const budgetUpdated = receipts.length > 0 && !!totals && totals.modelCalls === this.usage.modelCalls && totals.embeddingCalls === (this.usage.embeddingCalls ?? 0);
       // Incomplete legacy ledgers cannot justify changing a shared budget. New
       // reservations and settlements carry their snapshot in the same event.
-      const next = budgetUpdated ? { ...this.usage, ...totals! } : this.usage;
+      // The budget keeps charging reservations whose outcome is unknown; only the report separates them.
+      const { unverifiedTokens: unknownOutcome, ...settledTotals } = totals ?? { unverifiedTokens: 0 };
+      const next = budgetUpdated ? { ...this.usage, ...settledTotals, tokens: totals!.tokens + unknownOutcome } : this.usage;
       const summary = { attempted: Math.min(candidates.length, 16), confirmed: receipts.length, unresolved,
         remaining: Math.max(0, candidates.length - 16), budgetUpdated };
       if (receipts.length) {
@@ -2783,19 +2785,27 @@ export class SessionController {
     };
     /** Extract a text's derived figures, stated targets and conflicting
      * statements, and check them with the calculator. Pass 0 checks the
-     * draft; later passes re-check an audited text. */
-    const answerCheck = async (text: string, pass: number): Promise<AnswerCheck | undefined> => {
+     * draft; later passes re-check an audited text. A re-check after edits
+     * (`focus`) extracts only the edited passages and what depends on them;
+     * the previous results stand for the rest. */
+    const answerCheck = async (text: string, pass: number, focus?: { edits: AnswerEdit[]; previous: AnswerCheck | undefined; previousText: string }): Promise<AnswerCheck | undefined> => {
       if ((text.match(/\d[\d,.]*/gu) ?? []).length < 8) return undefined;
+      const passages = (focus?.edits ?? []).map(edit => edit.replace).filter(passage => passage.trim());
+      const removedValues = (focus?.edits ?? []).flatMap(edit => { const after = numberValues(edit.replace); return numberValues(edit.find).filter(value => !after.includes(value)); });
+      // Focus only when the edits are a small part of the text and there is an earlier check to stand for the rest.
+      const focused = !!focus?.previous && (passages.length > 0 || removedValues.length > 0) && passages.join("").length < text.length * 0.5;
       const request: ProviderRequest = { messages: [
-        { role: "system", content: FIGURE_EXTRACTION_PROMPT },
-        { role: "user", content: JSON.stringify({ request: prompt, draft: text }) },
+        { role: "system", content: focused ? FIGURE_EXTRACTION_PROMPT + RECHECK_FOCUS_NOTE : FIGURE_EXTRACTION_PROMPT },
+        { role: "user", content: JSON.stringify({ request: prompt, draft: text, ...(focused ? { changedPassages: passages, removedValues: [...new Set(removedValues)] } : {}) }) },
       ], toolChoice: "none", maxTokens: Math.min(limits.maxOutputTokens, 16384), temperature: 0, signal };
       if (!auditBudget(request)) return undefined;
       await this.emit("interaction_progress", { message: pass ? "Rechecking the corrected answer's figures" : "Recomputing the answer's figures" }, false);
       const response = await optionalPass("figure_check", request);
       if (!response) return undefined;
-      const check = checkAnswer(response.message.content, text, prompt);
+      const fresh = checkAnswer(response.message.content, text, prompt);
+      const check = focused ? carryForward(fresh, focus!.previous, focus!.previousText, text, focus!.edits) : fresh;
       await this.emit("figure_check", { pass, figures: check.figures.length, mismatches: check.figures.filter(result => !result.matches).length,
+        normalised: check.figures.filter(result => result.normalised).length, ...(focused ? { focused: true, extracted: fresh.figures.length } : {}),
         unevaluated: check.figures.filter(result => result.error).length, suspect: check.figures.filter(result => result.suspect).length,
         targets: check.targets.length, targetsMissed: check.targets.filter(target => !target.met && !target.error).length,
         conflicts: check.conflicts.length, draftSha256: hash(text) }, false);
@@ -2804,9 +2814,9 @@ export class SessionController {
     /** Read an audit reply as edits to `draft` (preferred) or as a full rewrite,
      * and decide whether the result may replace the draft. */
     const reviseFrom = (draft: string, response: Awaited<ReturnType<typeof answering.generate>>, bounds: Parameters<typeof rewriteDefect>[2],
-      refuseFor?: (edits: AnswerEdit[]) => (edit: AnswerEdit) => string | undefined): { mode: "edits" | "rewrite"; text?: string; defect?: string; applied: AnswerEdit[]; skipped: Array<{ reason: string }> } => {
+      refuseFor?: (edits: AnswerEdit[]) => (edit: AnswerEdit) => string | undefined): { mode: "edits" | "rewrite"; text?: string; defect?: string; applied: AnswerEdit[]; skipped: Array<{ reason: string }>; recovered?: boolean } => {
       const calls = (response.toolCalls ?? response.message.toolCalls ?? []).length;
-      const edits = calls ? undefined : parseAnswerEdits(response.message.content);
+      const parsed = calls ? undefined : parseAnswerEditList(response.message.content), edits = parsed?.edits;
       if (!edits) {
         // An edit list that does not parse is not an answer either.
         if (!calls && /^\s*(?:```(?:json)?\s*)?\{\s*"edits"\s*:/u.test(response.message.content)) return { mode: "edits", defect: "invalid_edits", applied: [], skipped: [] };
@@ -2818,7 +2828,7 @@ export class SessionController {
       // deletion does not discard the other edits.
       const result = applyAnswerEdits(draft, edits, refuseFor?.(edits), !bounds?.minRatio);
       const defect = !result.text.trim() ? "empty" : structureLoss(draft, result.text, bounds?.countLink);
-      return { mode: "edits", ...(defect ? { defect } : { text: result.text }), applied: result.applied, skipped: result.skipped };
+      return { mode: "edits", ...(defect ? { defect } : { text: result.text }), applied: result.applied, skipped: result.skipped, ...(parsed?.recovered ? { recovered: true } : {}) };
     };
     const consistencyAudit = async (decision: InteractionDecision): Promise<InteractionDecision> => {
       if (decision.mode !== "answer" || !longProse(decision)) return decision;
@@ -2869,25 +2879,30 @@ export class SessionController {
         let revised = outcome.text, reverted = 0;
         const refused = outcome.skipped.filter(item => item.reason.startsWith("confirmed_figure")).length;
         // Re-check the revised text while time remains and undo what the audit broke.
-        const after = revised !== text ? await answerCheck(revised, round + 1) : undefined;
+        const after = revised !== text ? await answerCheck(revised, round + 1, outcome.mode === "edits" ? { edits: outcome.applied, previous: check, previousText: text } : undefined) : undefined;
+        let standing = after;
         if (after) {
-          const failures = introducedFailures(after, text, check);
+          // Only a verified regression of a figure an edit touched is undone;
+          // a full rewrite is judged as one edit of the whole text.
+          const failures = introducedFailures(after, text, check, outcome.mode === "edits" ? outcome.applied : [{ find: text, replace: revised }]);
           if (failures.values.length || failures.targets.length) {
             if (outcome.mode === "rewrite") {
               await this.emit("consistency_answer_audit_rejected", { reason: "introduced_mismatch", round, mode: outcome.mode, values: failures.values.slice(0, 20), targets: failures.targets.slice(0, 10),
                 draftSha256: hash(text), draftChars: text.length, answerChars: revised.length }, false);
               break;
             }
-            const undo = editsToRevert(outcome.applied, failures, after);
-            if (undo.length) { revised = applyAnswerEdits(text, outcome.applied.filter(edit => !undo.includes(edit))).text; reverted = undo.length; }
+            const undo = editsToRevert(outcome.applied, failures);
+            if (undo.length) { revised = applyAnswerEdits(text, outcome.applied.filter(edit => !undo.includes(edit))).text; reverted = undo.length; standing = withoutReverted(after, failures); }
           }
         }
         await this.emit("consistency_answer_audit", { round, mode: outcome.mode, draftSha256: hash(text), answerSha256: hash(revised), changed: revised !== text,
-          ...(outcome.mode === "edits" ? { edits: outcome.applied.length, skippedEdits: outcome.skipped.length, refusedEdits: refused, revertedEdits: reverted } : {}),
+          ...(outcome.mode === "edits" ? { edits: outcome.applied.length, skippedEdits: outcome.skipped.length, refusedEdits: refused, revertedEdits: reverted, ...(outcome.recovered ? { recoveredEdits: true } : {}) } : {}),
           rechecked: after !== undefined, reviewPasses: round + 1, scope: "model_consistency_review_not_independent_verification" }, false);
-        const progressed = after !== undefined && !reverted && openIssues(after) < openIssues(check);
+        // A partial revert does not end the audit: what the re-check still
+        // finds, less what the undone edits introduced, goes to the next round.
+        const progressed = standing !== undefined && openIssues(standing) < openIssues(check);
         if (revised === text) break;
-        text = revised; check = after;
+        text = revised; check = standing;
         if (!progressed) break;
       }
       return text === decision.reply ? decision : { ...decision, reply: text };

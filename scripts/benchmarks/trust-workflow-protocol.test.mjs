@@ -39,7 +39,7 @@ test('follow-ups are bounded public user turns; aggregate usage survives session
   const sum=sumWorkflowUsage([known,{...known,tokens:100,estimated:true,pendingReservations:['unknown']}]);assert.equal(sum.tokens,110);assert.equal(sum.estimated,true);assert.deepEqual(sum.pendingReservations,['unknown']);
   const events=[{type:'model_intent',data:{id:'first',reservedTokens:100}},{type:'model_receipt',data:{id:'first',status:'completed',usage:{inputTokens:7,outputTokens:3,totalTokens:10,estimated:false}}},
     {type:'usage',data:{usage:{tokens:0}}},{type:'model_intent',data:{id:'second',reservedTokens:90}},{type:'tool_intent',data:{receipt:{id:'tool'}}},{type:'tool_intent',data:{receipt:{id:'tool'}}}];
-  const retained=candidateWorkflowUsage(events);assert.equal(retained.tokens,100);assert.equal(retained.modelCalls,2);assert.equal(retained.toolCalls,1);assert.equal(retained.estimated,true);assert.deepEqual(retained.pendingReservations,['second']);
+  const retained=candidateWorkflowUsage(events);assert.equal(retained.tokens,10);assert.equal(retained.unverifiedTokens,90);assert.equal(retained.modelCalls,2);assert.equal(retained.toolCalls,1);assert.equal(retained.estimated,true);assert.deepEqual(retained.pendingReservations,['second']);
   events.push({type:'model_receipt',data:{id:'second',status:'not_dispatched'}});assert.equal(candidateWorkflowUsage(events).tokens,10);
 });
 
@@ -143,7 +143,7 @@ test('a raw request that failed with no output releases its reservation, as Coda
   const limits={maxTotalTokens:5000,maxModelCalls:5,maxToolCalls:1,maxOutputTokens:400},events=[];
   const accounting=workflowAccounting(limits,(type,data)=>events.push({type,data}));
   await accounting.beforeRequest({id:'gateway-504'},{messages:[{role:'user',content:'Summarise the incident log'}],maxTokens:400});
-  assert.ok(accounting.snapshot().tokens>400);
+  assert.equal(accounting.snapshot().tokens,0);assert.ok(accounting.snapshot().unverifiedTokens>400,'an unsettled reservation is reported apart');
   assert.equal(await accounting.releaseFailedRequest('gateway-504',504),true);
   assert.equal(accounting.snapshot().tokens,0);assert.equal(accounting.snapshot().modelCalls,1);
   assert.deepEqual(accounting.snapshot().pendingReservations,[]);assert.equal(accounting.snapshot().estimated,false);

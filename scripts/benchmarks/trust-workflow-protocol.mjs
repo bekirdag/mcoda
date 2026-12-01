@@ -43,10 +43,10 @@ export function validateWorkflowCase(task) {
 export const workflowTurns = task => [{prompt: task.prompt, restoreSession: false}, ...(task.followUps ?? [])];
 
 export function sumWorkflowUsage(turns) {
-  const total = {tokens:0,inputTokens:0,outputTokens:0,modelCalls:0,toolCalls:0,embeddingCalls:0,embeddingTokens:0,estimated:false,pendingReservations:[]};
+  const total = {tokens:0,inputTokens:0,outputTokens:0,modelCalls:0,toolCalls:0,embeddingCalls:0,embeddingTokens:0,unverifiedTokens:0,estimated:false,pendingReservations:[]};
   for (const usage of turns) {
     if (!usage || !Number.isSafeInteger(usage.tokens) || usage.tokens < 0) return {estimated:true};
-    for (const key of ['tokens','inputTokens','outputTokens','modelCalls','toolCalls','embeddingCalls','embeddingTokens']) {
+    for (const key of ['tokens','inputTokens','outputTokens','modelCalls','toolCalls','embeddingCalls','embeddingTokens','unverifiedTokens']) {
       const value = usage[key] ?? 0;
       if (!Number.isSafeInteger(value) || value < 0) return {estimated:true};
       total[key] += value;
@@ -100,6 +100,10 @@ export function workflowLimits(config, execution) {
     maxOutputTokens: Math.max(work.maxOutputTokens,interaction.maxOutputTokens), timeoutMs: execution.deadlineMs };
 }
 
+/** The raw arm's usage ledger. Its budget charges a reservation until the
+ * call settles; its report (snapshot) gives the tokens of calls that completed
+ * and, apart, unverifiedTokens for reservations whose outcome is unknown (a
+ * 504, a lost connection), as Codali's accountedUsage does. */
 export function workflowAccounting(limits, emit = () => {}) {
   const pending = new Map();
   const usage = { tokens: 0, inputTokens: 0, outputTokens: 0, modelCalls: 0, toolCalls: 0, embeddingCalls: 0, embeddingTokens: 0, estimated: false };
@@ -110,7 +114,7 @@ export function workflowAccounting(limits, emit = () => {}) {
   };
   const settle = (id, total, input, output) => {
     const entry = pending.get(id);if(!entry)throw Error('Unknown or already settled usage receipt');
-    if (!Number.isSafeInteger(total) || total < 0) { usage.estimated = true;return; }
+    if (!Number.isSafeInteger(total) || total < 0) { usage.estimated = true;entry.completed = true;return; }
     usage.tokens+=total-entry.count;pending.delete(id);
     if(entry.type==='embedding'){usage.embeddingTokens+=total;usage.inputTokens+=total;}
     else { if(Number.isSafeInteger(input)&&input>=0)usage.inputTokens+=input;if(Number.isSafeInteger(output)&&output>=0)usage.outputTokens+=output; }
@@ -121,7 +125,10 @@ export function workflowAccounting(limits, emit = () => {}) {
     // A definite service failure with no output (HTTP 502/503, never a 504) spent no tokens; Codali
     // releases the same reservations (failed_without_output). The call still counts.
     releaseFailedRequest: async (id, status) => {const entry=pending.get(id);if(!entry||entry.type!=='model')return false;pending.delete(id);usage.tokens-=entry.count;await emit('model_request_failed',{id,status,releasedTokens:entry.count});return true;},
-    snapshot: () => ({...usage,estimated:usage.estimated||pending.size>0,pendingReservations:[...pending.keys()]}),
+    snapshot: () => {
+      const unverifiedTokens=[...pending.values()].filter(entry=>!entry.completed).reduce((sum,entry)=>sum+entry.count,0);
+      return {...usage,tokens:usage.tokens-unverifiedTokens,unverifiedTokens,estimated:usage.estimated||pending.size>0,pendingReservations:[...pending.keys()]};
+    },
     beforeRequest: async (invocation,request) => { const count=Math.ceil(JSON.stringify({messages:request.messages,tools:request.tools}).length/3)+(request.maxTokens??limits.maxOutputTokens);reserve(invocation.id,count,'model');await emit('model_request',{...invocation,reservedTokens:count,request:{...request,signal:undefined}}); },
     afterRequest: async (invocation,response) => { const measured=response.usage;settle(invocation.id,measured?.totalTokens??(Number.isSafeInteger(measured?.inputTokens)&&Number.isSafeInteger(measured?.outputTokens)?measured.inputTokens+measured.outputTokens:undefined),measured?.inputTokens,measured?.outputTokens);await emit('model_response',{...invocation,message:response.message,toolCalls:response.toolCalls,usage:measured}); },
     embeddingIntent: async intent => { reserve(intent.id,intent.estimatedTokens,'embedding');await emit('embedding_intent',intent); },
