@@ -147,6 +147,14 @@ test('cost: tokens and minutes per category and arm, with the token ratio', asyn
   assert.equal(report.research.after.unverifiedTokens, 14, 'estimated reservations are kept apart from verified tokens');
 });
 
+test('cost: a reported unverifiedTokens field is used as is, and the ratio stays on verified tokens', () => {
+  // .48: both arms report unknown-outcome reservations apart from usage.tokens.
+  const entry = (arm, usage) => ['k', { task: { id: 'k', category: 'design' }, arms: { [arm]: { result: { usage, elapsedMs: 60000 } } } }];
+  const after = costReport(new Map([entry('after', { tokens: 1500, inputTokens: 1000, outputTokens: 400, unverifiedTokens: 9000 })]), [{ id: 'k', category: 'design' }]);
+  const values = Object.values(after)[0].after;
+  assert.equal(values.medianTokens, 1400); assert.equal(values.unverifiedTokens, 9000);
+});
+
 test('anchors: tasks Codali lost points on come first, never ceiling-for-both or undelivered, reproducible', () => {
   const { selectAnchors } = tools;
   const entry = (id, kind, after, raw, delivered = true) => ({ cycle: 4, kind, delivered, task: { id, split: 'held_out' }, rubric: { id }, scores: { after, raw_tools: raw } });

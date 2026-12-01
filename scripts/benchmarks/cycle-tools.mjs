@@ -256,7 +256,8 @@ export const costReport = (attempts, gold) => {
     const bucket = ((groups[category(entry.task, rubrics.get(id))] ??= {})[arm] ??= { attempts: 0, tokens: [], minutes: [], errors: 0, unverified: 0 });
     bucket.attempts++; if (result.error) bucket.errors++;
     const verified = (result.usage?.inputTokens ?? 0) + (result.usage?.outputTokens ?? 0);
-    if (Number.isFinite(result.usage?.inputTokens)) { bucket.tokens.push(verified); bucket.unverified += Math.max(0, (result.usage.tokens ?? verified) - verified); }
+    // Since .48 both arms report unknown-outcome reservations as usage.unverifiedTokens (no longer inside usage.tokens).
+    if (Number.isFinite(result.usage?.inputTokens)) { bucket.tokens.push(verified); bucket.unverified += Number.isFinite(result.usage.unverifiedTokens) ? result.usage.unverifiedTokens : Math.max(0, (result.usage.tokens ?? verified) - verified); }
     if (Number.isFinite(result.elapsedMs)) bucket.minutes.push(result.elapsedMs / 60000);
   }
   const out = {};
