@@ -1,4 +1,4 @@
-import { evaluateWithUnits, numberValues, parseUnit, type AnswerCheck } from "./FigureCheck.js";
+import { evaluateReadings, numberValues, parseUnit, type AnswerCheck } from "./FigureCheck.js";
 
 /** A blind, independent solve of a quantitative request, compared with the
  * draft by quantity name. The figure check re-evaluates the draft's own
@@ -12,11 +12,13 @@ import { evaluateWithUnits, numberValues, parseUnit, type AnswerCheck } from "./
 
 export type InputRole = "given" | "target" | "plan" | "policy";
 export interface SolvedInput { name: string; value: number; unit?: string; quote: string; role: InputRole; assumed: boolean; }
-export interface SolvedQuantity { name: string; meaning: string; expression: string; unit?: string; value?: number; error?: string; uses: string[]; }
+/** `alternative`: the other reading of the expression's units when the two differ (see evaluateReadings);
+ * `countsDisagree`: its counted things (or those of a quantity it uses) do not cancel to its unit. */
+export interface SolvedQuantity { name: string; meaning: string; expression: string; unit?: string; value?: number; alternative?: number; countsDisagree?: boolean; error?: string; uses: string[]; }
 export interface IndependentSolve { inputs: SolvedInput[]; quantities: SolvedQuantity[]; }
 export interface DraftQuantity { name: string; stated: number; unit?: string; claim: string; }
 export interface Disagreement { name: string; meaning: string; draftClaim: string; draftValue: number; draftUnit?: string; independentValue: number; unit?: string;
-  expression: string; inputs: Array<{ name: string; value: number; unit?: string; quote: string }>; }
+  expression: string; inputs: Array<{ name: string; value: number; unit?: string; quote: string }>; caution?: string; }
 
 export const MAX_SOLVE_INPUTS = 30, MAX_SOLVE_QUANTITIES = 20;
 /** Two methods that differ by more than this factor are not rounding apart. */
@@ -47,6 +49,12 @@ const text = (value: unknown, max: number): string => typeof value === "string" 
 const squash = (value: string): string => value.toLowerCase().replace(/[‘’]/gu, "'").replace(/[“”]/gu, '"').replace(/[‐-―−]/gu, "-").replace(/[*_`]/gu, "").replace(/[\s  ]+/gu, " ").trim();
 const NAME = /^[A-Za-z_][A-Za-z0-9_]{0,60}$/u;
 const ROLES: InputRole[] = ["given", "target", "plan", "policy"];
+
+/** Literal unit conversions a writer puts into an expression by hand. */
+const CONVERSIONS = [60, 24, 1440, 3600, 86400, 168, 10080, 365, 8, 100, 1000, 1e6, 1e9, 1e12, 1e-3, 1e-6, 1024, 1024 ** 2, 1024 ** 3];
+const convertsByHand = (expression: string): boolean =>
+  numberValues(expression.replace(/\[[^\]]*\]/gu, " ").replace(/\b[A-Za-z_][A-Za-z0-9_]*\b/gu, " ")).some(value => CONVERSIONS.includes(value));
+const near = (a: number, b: number): boolean => Math.abs(a - b) <= 1e-6 * Math.max(1, Math.abs(a), Math.abs(b));
 
 /** Substitute names in an expression, leaving bracketed units alone. */
 const substitute = (expression: string, values: Map<string, { value: number; unit?: string }>): { text: string; unknown: string[]; used: string[] } => {
@@ -93,9 +101,14 @@ export function parseIndependentSolve(reply: string, request: string): Independe
       const { text: expression, unknown, used } = substitute(quantity.expression, values);
       if (unknown.length) { if (unknown.some(word => !names.has(word))) { quantity.error = `unknown name ${unknown.find(word => !names.has(word))}`; progress = true; } continue; }
       try {
-        const value = evaluateWithUnits(expression, quantity.unit, true);
+        const readings = evaluateReadings(expression, quantity.unit);
+        // A conversion written into the expression (/ 1000, * 24 * 60, / 1e6) means its numbers are read as written;
+        // otherwise the bracketed units convert. The other reading is kept when it differs.
+        const [value, other] = convertsByHand(quantity.expression) ? [readings.asWritten, readings.converted] : [readings.converted, readings.asWritten];
         if (!Number.isFinite(value)) throw new Error("not a finite number");
         quantity.value = value;
+        if (Number.isFinite(other) && !near(value, other)) quantity.alternative = other;
+        if (!readings.countsAgree || used.some(name => pending.find(item => item.name === name)?.countsDisagree)) quantity.countsDisagree = true;
         values.set(quantity.name, { value, ...(quantity.unit ? { unit: quantity.unit } : {}) });
         const all = new Set<string>(); for (const name of used) for (const input of uses.get(name) ?? []) all.add(input);
         uses.set(quantity.name, all);
@@ -133,6 +146,12 @@ const apart = (a: number, b: number): boolean => {
   return Math.max(a / b, b / a) > DISAGREEMENT_RATIO;
 };
 
+const prefixStep = (a: number, b: number): boolean => {
+  if (!a || !b || Math.sign(a) !== Math.sign(b)) return false;
+  const ratio = Math.max(Math.abs(a / b), Math.abs(b / a));
+  return [1, 2, 3, 4, 5].some(power => [1000 ** power, 1024 ** power].some(step => Math.abs(ratio / step - 1) <= 0.03));
+};
+
 /** Quantities on which the draft and the solve disagree, and those the draft never states. */
 export function compareWithDraft(solve: IndependentSolve, draftQuantities: DraftQuantity[]): { disagreements: Disagreement[]; unstated: SolvedQuantity[]; compared: number } {
   const disagreements: Disagreement[] = [], unstated: SolvedQuantity[] = [];
@@ -141,20 +160,33 @@ export function compareWithDraft(solve: IndependentSolve, draftQuantities: Draft
     if (quantity.value === undefined) continue;
     const draft = draftQuantities.find(item => item.name === quantity.name);
     if (!draft) { unstated.push(quantity); continue; }
-    const mine = inBase(quantity.value, quantity.unit), theirs = inBase(draft.stated, draft.unit);
-    // Different physical dimensions (a total against a rate) are not the same quantity; unknown units compare as written.
-    const [a, b] = mine && theirs ? (mine.dims === theirs.dims ? [mine.value, theirs.value] : [undefined, undefined]) : [quantity.value, draft.stated];
-    if (a === undefined || b === undefined) continue;
+    const theirs = inBase(draft.stated, draft.unit);
+    // Every reading of the solve's units is compared: a draft that matches either one agrees.
+    const readings = [quantity.value, ...(quantity.alternative === undefined ? [] : [quantity.alternative])];
+    let comparable = false, agrees = false, unitBlind = !theirs;
+    for (const reading of readings) {
+      const mine = inBase(reading, quantity.unit);
+      if (!mine) unitBlind = true;
+      // Different physical dimensions (a total against a rate) are not the same quantity; unknown units compare as written.
+      const [a, b] = mine && theirs ? (mine.dims === theirs.dims ? [mine.value, theirs.value] : [undefined, undefined]) : [reading, draft.stated];
+      if (a === undefined || b === undefined) continue;
+      comparable = true;
+      if (!apart(a, b)) agrees = true;
+    }
+    if (!comparable) continue;
     compared++;
-    if (!apart(a, b)) continue;
+    if (agrees) continue;
+    // Where a unit could not be read, or the solve's units read two ways, a ratio of exactly a
+    // prefix step (10^3 or 2^10 powers) is the unit handling, not the draft.
+    if ((unitBlind || quantity.alternative !== undefined) && prefixStep(quantity.value, draft.stated)) continue;
     disagreements.push({ name: quantity.name, meaning: quantity.meaning, draftClaim: draft.claim, draftValue: draft.stated, ...(draft.unit ? { draftUnit: draft.unit } : {}),
       independentValue: Number(quantity.value.toPrecision(6)), ...(quantity.unit ? { unit: quantity.unit } : {}), expression: quantity.expression,
-      inputs: solve.inputs.filter(input => quantity.uses.includes(input.name)).map(({ name, value, unit, quote }) => ({ name, value, ...(unit ? { unit } : {}), quote })) });
+      inputs: solve.inputs.filter(input => quantity.uses.includes(input.name)).map(({ name, value, unit, quote }) => ({ name, value, ...(unit ? { unit } : {}), quote })),
+      ...(quantity.countsDisagree ? { caution: "the counted things in the independent expression do not cancel to its unit, so its formula may be wrong" } : {}) });
   }
   return { disagreements, unstated, compared };
 }
 
-const near = (a: number, b: number): boolean => Math.abs(a - b) <= 1e-6 * Math.max(1, Math.abs(a), Math.abs(b));
 /** Numbers an expression uses, as written and in base units ("200[ms]" is 200 and 0.2). */
 const expressionInputs = (expression: string): number[] => {
   const values = numberValues(expression.replace(/\[[^\]]*\]/gu, " "));

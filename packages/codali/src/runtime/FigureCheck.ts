@@ -204,6 +204,58 @@ export function evaluateWithUnits(expression: string, unit?: string, counts = fa
   return base / target.factor;
 }
 
+/** Both readings of an expression whose inputs carry units, in `unit`.
+ * `converted` takes each bracketed unit at its value (200[ms] is 0.2 s) and
+ * converts the result into `unit`; `asWritten` takes every input as the number
+ * written and assumes the expression's own constants (/ 1000, * 24 * 60, / 1e6)
+ * already land in `unit`. A writer who converts by hand and also declares the
+ * result unit gets both conversions from `converted` alone (20 MB read as
+ * 2e-5 MB), so neither reading is assumed. Physical dimensions must agree with
+ * `unit` (they are the same for both readings; throws otherwise); counted
+ * things ([files], [users]) are reported in `countsAgree`, not thrown. A unit
+ * the parser does not know (a remark in brackets, a made-up word) is read as a
+ * plain count, and `checked` is false when the result unit itself is unknown. */
+export interface UnitReadings { converted: number; asWritten: number; countsAgree: boolean; checked: boolean; }
+const cleanUnit = (unit: string): string => unit.replace(/\([^)]*\)/gu, " ").replace(/\s+/gu, " ").trim();
+export function evaluateReadings(expression: string, unit?: string): UnitReadings {
+  const units = [...expression.matchAll(QUANTITY)].map(match => cleanUnit(match[2])).concat(unit?.trim() ? [cleanUnit(unit)] : []);
+  const bareB: BareB = units.some(text => text !== "B" && (parseUnit(text)?.dims.byte ?? 0) !== 0) ? "bytes" : "billion";
+  const read = (raw: string | undefined): UnitValue | undefined => raw === undefined ? { factor: 1, dims: {} } : parseUnit(cleanUnit(raw), bareB, true);
+  const target = read(unit);
+  const asWritten = evaluate(expression.replace(QUANTITY, (_whole, number: string) => `(${number.replace(/,/gu, "")})`));
+  if (!HAS_QUANTITY.test(expression)) {
+    const plain = evaluate(expression);
+    return { converted: target ? plain / target.factor : plain, asWritten, countsAgree: !target || Object.keys(target.dims).every(key => !key.startsWith("#") || !target.dims[key]), checked: !!target };
+  }
+  const only = (dims: Dims, counted: boolean): Dims => Object.fromEntries(Object.entries(dims).filter(([key]) => key.startsWith("#") === counted));
+  const substitute = (scale: (dims: Dims) => number, text = expression) => text.replace(QUANTITY, (_whole, number: string, raw: string) => {
+    const value = read(raw) ?? { factor: 1, dims: {} };
+    return `(${number.replace(/,/gu, "")}*${value.factor * scale(value.dims)})`;
+  });
+  const base = evaluate(substitute(() => 1));
+  if (!target) return { converted: asWritten, asWritten, countsAgree: true, checked: false };
+  // Rounding does not commute with rescaling (ceil(2.4 trips) is 3, ceil(2.4 * 1.07) is not 3 * 1.07),
+  // so dimensions are checked on the expression without its ceil/floor/round.
+  const smooth = expression.replace(/\b(?:ceil|floor|round)\s*\(/gu, "(");
+  let countsAgree = true, smoothBase = base;
+  try { smoothBase = smooth === expression ? base : evaluate(substitute(() => 1, smooth)); } catch { smoothBase = 0; }
+  if (smoothBase !== 0) {
+    const physical = evaluate(substitute(dims => rescale(only(dims, false)), smooth)), expectedPhysical = rescale(only(target.dims, false));
+    if (Math.abs(physical / smoothBase - expectedPhysical) > 1e-6 * expectedPhysical) throw new Error(`units of the expression do not agree with ${unit || "a plain number"}`);
+    const counted = evaluate(substitute(dims => rescale(only(dims, true)), smooth)), expectedCounted = rescale(only(target.dims, true));
+    countsAgree = Math.abs(counted / smoothBase - expectedCounted) <= 1e-6 * expectedCounted;
+  }
+  // A rounding in base units (ceil of trips per second) is not the rounding meant: when the two readings agree
+  // before rounding, the rounded number as written is the converted one too; otherwise the unrounded value.
+  if (smooth !== expression) {
+    const plain = smoothBase / target.factor;
+    let written: number | undefined;
+    try { written = evaluate(smooth.replace(QUANTITY, (_whole, number: string) => `(${number.replace(/,/gu, "")})`)); } catch { written = undefined; }
+    return { converted: written !== undefined && Math.abs(plain - written) <= 1e-9 * Math.max(1, Math.abs(plain)) ? asWritten : plain, asWritten, countsAgree, checked: true };
+  }
+  return { converted: base / target.factor, asWritten, countsAgree, checked: true };
+}
+
 /** Equal within 2% or the stated value's own rounding, whichever is looser. */
 export function figureMatches(stated: number, computed: number): boolean {
   const scale = Math.max(Math.abs(stated), Math.abs(computed));

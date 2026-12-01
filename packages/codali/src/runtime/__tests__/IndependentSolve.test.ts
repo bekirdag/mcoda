@@ -50,7 +50,10 @@ test("the solve is evaluated by name with units, in any order, and a quote the r
   assert.equal(Number(value("closures_per_book_per_day")!.value!.toFixed(6)), 3.6);
   assert.ok(Math.abs(value("hours_needed")!.value! - 0.97268 * 3000 / 400) < 0.01);
   assert.ok(Math.abs(value("late")!.value! - 2 * value("hours_needed")!.value!) < 1e-9);
-  assert.match(String(value("bad")!.error), /units/);
+  // Counted things that do not cancel do not drop the quantity (solves name them loosely: phones for updates); it is marked.
+  assert.equal(Number(value("bad")!.value!.toFixed(6)), 0.09);
+  assert.equal(value("bad")!.countsDisagree, true);
+  assert.equal(value("hours_needed")!.countsDisagree, undefined);
   assert.deepEqual(value("hours_needed")!.uses.sort(), ["books", "close_rate", "readers", "shelf", "worker_rate"]);
   assert.equal(solve.inputs.find(item => item.name === "overhead")!.assumed, true);
   assert.equal(parseIndependentSolve("not json", libraryPrompt), undefined);
@@ -71,6 +74,59 @@ test("the draft's figures are compared by quantity name: a model error is a disa
   assert.deepEqual(result.disagreements[0].inputs.map(item => item.name).sort(), ["books", "close_rate", "readers", "shelf"]);
   assert.equal(result.compared, 2);
   assert.deepEqual(result.unstated.map(item => item.name), ["closures_per_day", "touched_fraction"]);
+});
+
+// Fresh variants for the .48 solve-evaluation fix: a sensor fleet's storage and a bakery's van fleet.
+test("a conversion written into the expression with a declared result unit is applied once, and the other reading is not a dispute", () => {
+  const prompt = "A fleet of 2 million sensors each sends one 250-byte reading every 10 minutes. Size the daily storage.";
+  const solve = parseIndependentSolve(JSON.stringify({ inputs: [
+    { name: "sensors", value: 2000000, unit: "sensors", quote: "2 million sensors", role: "given" },
+    { name: "reading_bytes", value: 250, unit: "bytes/reading", quote: "250-byte reading", role: "given" },
+    { name: "interval", value: 10, unit: "minutes", quote: "every 10 minutes", role: "given" },
+  ], quantities: [
+    { name: "readings_per_day", meaning: "readings per sensor per day", expression: "24 * 60 / interval", unit: "readings/day" },
+    { name: "daily_gb", meaning: "storage per day", expression: "sensors * readings_per_day * reading_bytes / 1e9", unit: "GB/day" },
+    { name: "daily_gb_units", meaning: "storage per day, units only", expression: "sensors * readings_per_day * reading_bytes", unit: "GB/day" },
+  ] }), prompt)!;
+  const value = (name: string) => solve.quantities.find(item => item.name === name)!;
+  assert.equal(value("readings_per_day").value, 144);
+  assert.equal(Number(value("daily_gb").value!.toFixed(6)), 72);
+  assert.equal(Number(value("daily_gb_units").value!.toFixed(6)), 72);
+  const compared = compareWithDraft(solve, [
+    { name: "daily_gb", stated: 72, unit: "GB/day", claim: "the fleet stores 72 GB per day" },
+    { name: "daily_gb_units", stated: 72000, unit: "MB/day", claim: "the fleet stores 72 GB per day" },
+  ]);
+  assert.deepEqual(compared.disagreements, []);
+  assert.equal(compared.compared, 2);
+  // A draft off by exactly a prefix step from an expression whose units read two ways is the unit handling, not a dispute;
+  // a draft off by another factor still is one.
+  const ambiguous = { ...solve, quantities: [{ ...value("daily_gb"), value: 72, alternative: 72e-9 }] };
+  assert.deepEqual(compareWithDraft(ambiguous, [{ name: "daily_gb", stated: 72000, unit: "GB/day", claim: "x" }]).disagreements, []);
+  assert.deepEqual(compareWithDraft(ambiguous, [{ name: "daily_gb", stated: 30, unit: "GB/day", claim: "x" }]).disagreements.map(item => item.independentValue), [72]);
+});
+
+test("a typical solve evaluates: rounding functions, fractions and percent, loosely named counted things, remarks in units", () => {
+  const prompt = "A bakery gets 1,800 orders a day, 12% are cancelled; a van carries 40 orders per trip and a route takes 90 minutes; the depot is open 16 hours; the current fleet is 6 vans.";
+  const reply = JSON.stringify({ inputs: [
+    { name: "orders_per_day", value: 1800, unit: "orders/day", quote: "1,800 orders a day", role: "given" },
+    { name: "cancel_rate", value: 0.12, unit: "fraction", quote: "12% are cancelled", role: "given" },
+    { name: "van_capacity", value: 40, unit: "orders/trip", quote: "40 orders per trip", role: "given" },
+    { name: "route_minutes", value: 90, unit: "minutes", quote: "a route takes 90 minutes", role: "given" },
+    { name: "open_hours", value: 16, unit: "hours", quote: "open 16 hours", role: "given" },
+    { name: "fleet", value: 6, unit: "vans", quote: "6 vans", role: "plan" },
+    { name: "buffer_minutes", value: 15, unit: "minutes (assumed)", quote: "", role: "given" },
+  ], quantities: [
+    { name: "orders_served", meaning: "orders delivered per day", expression: "orders_per_day * (1 - cancel_rate)", unit: "orders/day" },
+    { name: "trips_needed", meaning: "van trips per day", expression: "ceil(orders_served / van_capacity)", unit: "trips/day" },
+    { name: "trips_per_van", meaning: "trips one van makes in a day", expression: "floor(open_hours * 60 / route_minutes)", unit: "trips" },
+    { name: "vans_needed", meaning: "vans needed", expression: "ceil(trips_needed * 1[day] / trips_per_van)", unit: "vans" },
+    { name: "van_utilisation", meaning: "share of van trips used", expression: "trips_needed * 1[day] / (vans_needed * trips_per_van)", unit: "%" },
+    { name: "spare_vans", meaning: "vans of the current fleet left over", expression: "max(0, fleet - vans_needed)", unit: "vans" },
+    { name: "route_with_buffer", meaning: "route time with buffer", expression: "route_minutes + buffer_minutes", unit: "minutes (incl. buffer)" },
+  ] });
+  const solve = parseIndependentSolve(reply, prompt)!;
+  const values = Object.fromEntries(solve.quantities.map(item => [item.name, item.value === undefined ? item.error : Number(item.value.toFixed(6))]));
+  assert.deepEqual(values, { orders_served: 1584, trips_needed: 40, trips_per_van: 10, vans_needed: 4, van_utilisation: 100, spare_vans: 2, route_with_buffer: 105 });
 });
 
 test("a stated input that no derived figure of the draft uses is reported", () => {
@@ -174,6 +230,19 @@ test("a draft built on a wrong model is corrected: the blind solve disputes its 
   const check = events.find(event => event.type === "independent_check");
   assert.equal(check?.data.compared, 3);
   assert.equal(events.find(event => event.type === "consistency_answer_audit")?.data.refusedEdits, 0);
+});
+
+test("a dispute reaches the audit as two derivations to check, with both formulas, and the solve may itself be wrong", async t => {
+  const script = scripted(librarySolve, [lookupReply, recheck], () => JSON.stringify({ edits: [] }));
+  await run(t, script.provider);
+  const packet = JSON.parse(script.audits[0].messages[1].content);
+  const first = (packet.independentChecks as Array<Record<string, unknown>>)[0];
+  assert.equal(first.check, "two derivations disagree; check which is right");
+  assert.equal(first.draftExpression, "45 * 240 / 120000");
+  assert.equal(first.independentExpression, "closures_per_day * shelf / books");
+  assert.ok(Array.isArray(first.independentInputs));
+  assert.match(script.audits[0].messages[0].content, /independent derivation may itself be wrong \(it can leave out a stated input/);
+  assert.match(script.audits[0].messages[0].content, /a question, not an established error/);
 });
 
 test("the audit keeps given plan values apart from requirements and leaves the user's policy values open", async t => {
