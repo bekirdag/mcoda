@@ -2503,6 +2503,52 @@ test("a research draft that names open points goes back to research while time r
   assert.equal(pushes.length, 1); assert.equal(pushes[0].data.openPoints, 1);
 });
 
+test("requested items a draft silently leaves out go back to research, and the answer names any still missing", async t => {
+  const config = structuredClone(base);
+  config.interaction = { strategy: "adaptive", maxModelCalls: 14, maxTotalTokens: 200000, timeoutMs: 1_800_000 };
+  t.mock.method(DocdexClient.prototype, "initialize", async () => ({ repoId: "fixture" }));
+  t.mock.method(DocdexClient.prototype, "waitForIndex", async () => ({ num_docs: 1 }));
+  let searches = 0;
+  t.mock.method(DocdexClient.prototype, "webResearch", async () => ++searches === 1
+    ? { pages: [{ url: "https://agency.example/permits/tb-22", content: "Permit TB-22 was issued on 14 April 2026 and allows dredging of 180,000 cubic metres in Tamsin Bay." }] }
+    : { pages: [{ url: "https://tribunal.example/appeals/2026-031", content: "Appeal 2026-031 against permit TB-22 was dismissed on 2 September 2026." }] });
+  const prompt = `Research the Tamsin Bay harbour dredging permit and answer each point:
+1. The date the environment agency issued the dredging permit.
+2. The permitted dredging volume.
+3. Whether the permit was appealed.
+4. The date the seagrass monitoring report is due.`;
+  // Neither answer admits a gap in any wording: items are simply left out.
+  const first = "## Tamsin Bay dredging permit\n- Issued on 14 April 2026 by the environment agency (https://agency.example/permits/tb-22).\n- Permitted volume: 180,000 cubic metres (https://agency.example/permits/tb-22).";
+  const second = `${first}\n- Appeal: dismissed on 2 September 2026 (https://tribunal.example/appeals/2026-031).`;
+  let calls = 0;
+  const { controller, events } = await fixture(t, { name: "fixture", supportsToolCalls: true, generate: async request => {
+    calls++;
+    if (/Evidence audit/.test(String(request.messages[0]?.content))) return reply(JSON.parse(String(request.messages.at(-1)!.content)).draft);
+    if (calls === 1) return { ...reply(""), toolCalls: [{ id: "web1", name: "codali", args: { name: "docdex_web_research", args: { query: "Tamsin Bay dredging permit issued volume" } } }] };
+    if (calls === 2) return reply(first);
+    if (calls === 3) {
+      const push = request.messages.map(message => String(message.content)).find(content => content.startsWith("Not delivered yet"))!;
+      assert.match(push, /the draft does not settle every requested item\.\n4 items requested, 2 settled\.\nRequested items nothing has been searched or opened for yet:\n- Whether the permit was appealed\n- The date the seagrass monitoring report is due/);
+      assert.match(push, /items nothing was done for first/);
+      // Every later step carries the state of the requested items.
+      assert.match(String(request.messages.at(-1)!.content), /^Requested items, as decided from the request and the saved draft:/);
+      return { ...reply(""), toolCalls: [{ id: "web2", name: "codali", args: { name: "docdex_web_research", args: { query: "Tamsin Bay permit appeal" } } }] };
+    }
+    return reply(second);
+  } }, config, undefined, true, { allowWeb: true });
+  const answer = await controller.interact(prompt);
+  assert.equal(searches, 2);
+  const pushes = events.filter(event => event.type === "research_coverage_requested");
+  assert.equal(pushes.length, 2);
+  assert.equal(pushes[0].data.openPoints, 0); assert.equal(pushes[0].data.itemsOpen, 2); assert.equal(pushes[1].data.itemsOpen, 1);
+  assert.match(answer.content, /dismissed on 2 September 2026/);
+  // The one item never researched gets an honest line instead of silence.
+  assert.match(answer.content, /Requested points this answer does not settle:\n- The date the seagrass monitoring report is due: not answered; it was not researched in the time available\.$/);
+  assert.doesNotMatch(answer.content, /appealed: not answered|issued the dredging permit: not answered/);
+  const coverage = events.find(event => event.type === "research_item_coverage")!;
+  assert.deepEqual([coverage.data.items, coverage.data.answered, coverage.data.absent], [4, 3, 1]);
+});
+
 test("open points are accepted when the time for more research has gone", async t => {
   const config = structuredClone(base);
   // Five minutes in all: the answer reserve leaves less than the four minutes more research needs.

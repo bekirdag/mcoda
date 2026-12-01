@@ -121,6 +121,18 @@ export function selectResearchEvidence(packets: ResearchPacket[], request: strin
   return selected;
 }
 
+/** The pages whose text a packet carries: an opened page is one; a search
+ * result packet carries several pages as JSON (possibly cut short), each read
+ * as its own source. Links a search only listed (no text) are not pages read. */
+export function packetPages(packet: ResearchPacket): Array<{ source: string; passage: string }> {
+  return /^https?:/.test(packet.source) ? [{ source: packet.source, passage: packet.passage }]
+    : [...packet.passage.matchAll(/"url"\s*:\s*"(https?:[^"\s]{1,1000})"\s*,\s*"content"\s*:\s*"((?:[^"\\]|\\.){0,3000})/gu)]
+      .map(match => ({ source: match[1], passage: match[2].replace(/\\[nrt]/gu, " ").replace(/\\(["\\/])/gu, "$1") }));
+}
+
+/** Keys of the pages a packet shows the text of (see packetPages). */
+export const readPageKeys = (packet: ResearchPacket): string[] => packetPages(packet).filter(page => page.passage.trim()).map(page => sourceKey(page.source));
+
 /** What an investigation found, as a report, for when its answer could not be
  * written: the model service was down or the final request would have run past
  * the time limit. In cycle 6 a 41-minute investigation delivered nothing
@@ -203,10 +215,10 @@ export function sameSearch(a: string, b: string): boolean {
   return shared >= 3 && shared / Math.min(left.size, right.size) >= 0.8;
 }
 
-const OPEN_POINT = /\b(?:unverified|not (?:been )?(?:independently )?verified|unconfirmed|(?:could not|couldn't|can ?not|cannot|was unable to|were unable to|unable to|failed to|did not manage to) (?:be )?(?:independently )?(?:verif(?:y|ied)|confirm(?:ed)?|find|found|locate[d]?|access(?:ed)?|retrieved?|determined?|establish(?:ed)?|open(?:ed)?)|no (?:primary|official|direct|reliable|authoritative) (?:source|page|document|record|figure|confirmation)s? (?:was|were|has been|have been|could be) (?:found|located|retrieved|identified)|(?:was|were) not found (?:during|in) (?:this|the|my) (?:research|search|investigation|review)|remains? (?:unclear|unconfirmed|to be (?:confirmed|verified|determined))|to be (?:confirmed|determined|verified)|tbd)\b/iu;
+const OPEN_POINT = /\b(?:unverified|not (?:been )?(?:independently )?verified|unconfirmed|(?:could not|couldn't|can ?not|cannot|was unable to|were unable to|unable to|failed to|did not manage to) (?:be )?(?:independently )?(?:verif(?:y|ied)|confirm(?:ed)?|find|found|locate[d]?|access(?:ed)?|retrieved?|determined?|establish(?:ed)?|open(?:ed)?)|no (?:primary|official|direct|reliable|authoritative) (?:source|page|document|record|figure|confirmation)s? (?:was|were|has been|have been|could be) (?:found|located|retrieved|identified)|(?:was|were) not found (?:during|in) (?:this|the|my) (?:research|search|investigation|review)|remains? (?:unclear|unconfirmed|to be (?:confirmed|verified|determined))|to be (?:confirmed|determined|verified)|tbd|not (?:yet )?(?:been )?(?:retrieved|opened)|not yet (?:been )?(?:found|located|established|confirmed|identified|read|checked)|not (?:been )?established (?:from|in|by|on) (?:\S+ ){0,4}?(?:sources?|pages?|documents?|records?|evidence|search(?:es)?|research)|i (?:have|had|haven['’]t|hadn['’]t)(?: not)? (?:yet )?(?:found|retrieved|opened|located|confirmed|verified|established|read|been able)|no (?:\S+ ){0,3}?(?:sources?|pages?|documents?|records?) (?:(?:was|were|has been|have been) )?(?:retrieved|opened|read)(?: yet)?|(?:pending|awaiting) (?:verification|confirmation|retrieval)|(?:still|yet) to be (?:found|retrieved|opened|located|established|checked))\b/iu;
 
 /** A whole table cell that says the row's fact was not settled by the research. */
-const GAP_CELL = /^(?:(?:still |yet )?not (?:yet )?(?:been )?(?:established|found|located|confirmed|verified|determined|identified|retrieved)(?: (?:yet|in (?:this|the) (?:research|search)|from (?:a |any )?(?:primary|official) sources?))?|unverified|unconfirmed|no (?:primary |official )?(?:source|data|figure|record)s? found|to be (?:confirmed|determined|verified)|tbd|\?+)[.!]?$/iu;
+const GAP_CELL = /^(?:(?:still |yet )?not (?:yet )?(?:been )?(?:established|found|located|confirmed|verified|determined|identified|retrieved|opened|read)(?: (?:yet|in (?:this|the) (?:research|search)|(?:from|in|on|by|via) [^|]{1,60}))?|unverified|unconfirmed|(?:still )?(?:pending|missing)(?: (?:verification|confirmation|source|data))?|no (?:primary |official )?(?:source|data|figure|record)s? (?:found|retrieved|yet)|to be (?:confirmed|determined|verified)|tbd|\?+)[.!]?$/iu;
 
 /** The row of a markdown table one of whose cells is a gap marker, as "cell — cell". */
 function tableGapRow(block: string): string | undefined {
@@ -236,6 +248,17 @@ export function openResearchPoints(draft: string, limit = 8): string[] {
       if (points.length >= limit) return points;
       continue;
     }
+    // "Label: Not yet established from the agency's pages." A list item or
+    // bold label whose whole value is a gap marker (cycle 8 drafts wrote their
+    // gaps this way, in bullets and bold prose rather than tables).
+    const labelled = /^(.{3,160}?)(?::|\s[—–-]\s)\s*(.+)$/u.exec(line);
+    // Either side may carry the marker: "Board chair: pending" or "MISSING: the chair's name".
+    if (labelled && [labelled[2], labelled[1]].some(side => GAP_CELL.test(side.replace(/\*\*|__|`/gu, "").trim()))) {
+      const point = line.replace(/\s+/gu, " ").trim().slice(0, 240), key = point.toLowerCase().slice(0, 80);
+      if (!seen.has(key)) { seen.add(key); points.push(point); }
+      if (points.length >= limit) return points;
+      continue;
+    }
     if (line.length < 12 || !OPEN_POINT.test(line)) continue;
     // Only the sentences that carry the admission, not the settled ones beside them.
     for (const sentence of line.split(/(?<=[.!?])\s+(?=[\p{Lu}\d"“(])/u).filter(part => OPEN_POINT.test(part))) {
@@ -246,4 +269,281 @@ export function openResearchPoints(draft: string, limit = 8): string[] {
     }
   }
   return points;
+}
+
+// Requested items. The open-points detector above reads only the draft's own
+// wording, so a draft that never admits a gap, or admits it in words the
+// patterns do not know, looked complete: in cycle 8 the coverage push fired in
+// 0 of 18 research turns while drafts left up to half the requested items
+// unanswered. What the request asks for is decided here from the request, and
+// each item is then checked against the answer and the pages actually read.
+
+/** One thing a request asks for, as written, with the words that identify it. */
+export interface RequestedItem { id: number; text: string; terms: string[]; timed: boolean }
+/** A search or page open made for the request (successful or not). */
+export interface ResearchAttempt { query?: string; url?: string }
+/** Where an item stands. Without an answer: researched or not. With one:
+ * answered (rests on a page read in this session), unsupported (stated, but
+ * neither a page read nor its figures/dates back it), admitted (the answer
+ * says it is open) or absent (the answer does not address it). */
+export type ItemState = "answered" | "unsupported" | "admitted" | "absent" | "researched" | "unresearched";
+export interface ItemEntry { item: RequestedItem; state: ItemState; attempts: string[] }
+
+const STOP_WORDS = new Set(("a an the and or of to in on at by for from with without into about as is are was were be been being has have had do does did it its "
+  + "this that these those their there which what when where who whom whose why how whether if than then so such any each every all some most more less much many per "
+  + "via vs versus also not no nor only own same other others both either can could should would may might must shall will give state list provide report identify "
+  + "include including find name named explain describe summarise summarize note show tell please research answer question questions point points item items following "
+  + "below above one two three four five six seven eight nine ten i we you me my our your use using based eg ie etc").split(" "));
+/** Words that only shape the answer (format, length, citing), never a requested fact. */
+const FORMAT_WORDS = new Set(("cite citation citations cited source sources link links url urls table tables format formatted word words length concise brief short "
+  + "markdown bullet bullets heading headings english reference references primary official keep under over maximum minimum response sentence sentences "
+  + "paragraph paragraphs reply output style tone clear plain language").split(" "));
+const MONTHS = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"];
+const TIMED = /\b(?:when|dates?|dated|days?|deadline|schedul\w*|next|latest|most recent|current(?:ly)?|still|status|whether|in force|effective|took effect|take effect|adopt\w*|approv\w*|merged?|ratif\w*|entered into|enter into|publish\w*|since|expir\w*|revoked?|withdrawn|signed|meeting|session)\b/iu;
+const URLS = /https?:\/\/[^\s<>()[\]"'`\\]+/gu;
+const stem = (word: string): string => {
+  const plain = word.toLowerCase().normalize("NFKD").replace(/[̀-ͯ]/gu, "").replace(/['’]s$/u, "");
+  if (/\d/u.test(plain)) return plain;
+  const single = plain.length > 3 && plain.endsWith("s") && !plain.endsWith("ss") ? plain.slice(0, -1) : plain;
+  return single.length > 5 ? single.slice(0, 5) : single;
+};
+const FORMAT_STEMS = new Set([...FORMAT_WORDS].map(stem));
+/** The identifying words of a text: stems of content words, and identifiers
+ * with digits whole and in parts ("S-101" gives s-101, s and 101). */
+const termsOf = (text: string): string[] => {
+  const terms = new Set<string>();
+  for (const match of text.replace(URLS, " ").matchAll(/[\p{L}\p{N}]+(?:[.\-/][\p{L}\p{N}]+)*/gu)) {
+    const token = match[0].toLowerCase();
+    if (/\d/u.test(token)) terms.add(token);
+    for (const part of token.split(/[.\-/]/u)) {
+      if (part.length < 2 || STOP_WORDS.has(part)) continue;
+      terms.add(stem(part));
+    }
+  }
+  return [...terms];
+};
+const formatOnly = (terms: string[]): boolean => {
+  const words = terms.filter(term => !/\d/u.test(term));
+  return words.length > 0 && words.every(term => FORMAT_STEMS.has(term));
+};
+const LIST_ITEM = /^(\s*)(?:\(?(?:\d{1,2}|[a-z]|[ivx]{1,4})[.)]|[-*•–])\s+(.+)$/iu;
+const INLINE_MARKER = /(?:^|\s)\((?:\d{1,2}|[a-z]|[ivx]{1,4})\)\s+/giu;
+const SERIES_START = /^(?:the|its|their|his|her|which|whether|when|who|how|what|where|any|a|an)\b/iu;
+
+/** Split one stretch of request text into the items it enumerates: inline
+ * "(a) … (b) …" markers, a semicolon series, or a comma series of noun phrases. */
+const splitEnumeration = (text: string): string[] => {
+  const markers = [...text.matchAll(INLINE_MARKER)];
+  if (markers.length >= 2) {
+    return markers.map((match, index) => text.slice(match.index! + match[0].length, markers[index + 1]?.index ?? text.length)
+      .replace(/[\s,;]*(?:\b(?:and|or))?[\s,;.]*$/iu, "").trim()).filter(Boolean);
+  }
+  const semi = text.split(/\s*;\s*/u).map(part => part.replace(/^(?:and|or)\s+/iu, "").trim()).filter(Boolean);
+  if (semi.length >= 2 && semi.every(part => termsOf(part).length >= 2)) return semi;
+  // "Give the closing date, the adopting body, the effective date and whether …"
+  // The series starts after the request verb ("For the X project, give …").
+  const verb = /(?:^|[\s,:])(?:please\s+)?(?:give|state|list|provide|report|identify|find|name|include|tell me|say)\s+/iu.exec(text);
+  const body = verb ? text.slice(verb.index + verb[0].length) : text;
+  const series = body.split(/\s*,\s*(?:and\s+|or\s+)?|\s+and\s+(?=(?:the|its|their|whether|which|when|who|how|what)\b)/iu).map(part => part.trim()).filter(Boolean);
+  if (series.length >= 3 && series.filter(part => SERIES_START.test(part)).length >= series.length - 1 && series.every(part => termsOf(part).length >= 1)) return series;
+  return [text.trim()];
+};
+
+/** The items a request asks for, decided from its structure: list items
+ * (with their sub-items), inline enumerations, semicolon and comma series,
+ * and questions. Instructions about the answer's form are not items. Fewer
+ * than two items means the request is a single question: nothing is tracked. */
+export function requestedItems(request: string, limit = 40): RequestedItem[] {
+  const texts: Array<{ text: string; source: string; context: string }> = [];
+  const lines = request.split(/\r?\n/u);
+  const listed: Array<{ indent: number; text: string; header: boolean }> = [];
+  for (const line of lines) {
+    const match = LIST_ITEM.exec(line);
+    if (match) { listed.push({ indent: match[1].replace(/\t/gu, "    ").length, text: match[2].trim(), header: false }); continue; }
+    // An indented line without a marker continues the item above it.
+    if (listed.length && /^\s{2,}\S/u.test(line)) listed.at(-1)!.text += ` ${line.trim()}`;
+  }
+  if (listed.length >= 2) {
+    for (let index = 0; index < listed.length; index++) {
+      const entry = listed[index], next = listed[index + 1];
+      // "3. Approvals by each regulator:" over deeper items is their heading, not an item.
+      if (next && next.indent > entry.indent && /:\s*$/u.test(entry.text)) { entry.header = true; continue; }
+      const parent = listed.slice(0, index).reverse().find(item => item.header && item.indent < entry.indent);
+      const context = parent ? parent.text.replace(/:\s*$/u, "") : "";
+      for (const part of splitEnumeration(entry.text)) texts.push({ text: context ? `${context}: ${part}` : part, source: part, context });
+    }
+    // Questions asked in the prose around the list are items too.
+    const prose = lines.filter(line => !LIST_ITEM.test(line)).join(" ");
+    for (const question of prose.match(/[^.?!]*\?/gu) ?? []) texts.push({ text: question.trim(), source: question, context: "" });
+  } else {
+    for (const sentence of request.replace(/\s+/gu, " ").split(/(?<=[.?!])\s+(?=[\p{Lu}\d("])/u)) {
+      const parts = splitEnumeration(sentence.replace(/\.$/u, ""));
+      if (parts.length >= 2) for (const part of parts) texts.push({ text: part, source: part, context: sentence });
+      else if (/\?\s*$/u.test(sentence)) texts.push({ text: sentence.trim(), source: sentence, context: "" });
+    }
+  }
+  const items: RequestedItem[] = [], seen = new Set<string>();
+  for (const { text, source, context } of texts) {
+    const terms = termsOf(source);
+    if (!terms.length || formatOnly(terms)) continue;
+    const key = [...terms].sort().join(" ");
+    if (seen.has(key)) continue;
+    seen.add(key);
+    items.push({ id: items.length + 1, text: text.replace(/\s+/gu, " ").replace(/[\s.;,:]+$/u, "").trim().slice(0, 160), terms, timed: TIMED.test(source) || TIMED.test(context) && !SERIES_START.test(source) });
+    if (items.length >= limit) break;
+  }
+  return items.length >= 2 ? items : [];
+}
+
+/** Term weights over a set of items: a word every item shares (the topic) identifies none of them. */
+const termWeights = (items: RequestedItem[]): Map<string, number> => {
+  const df = new Map<string, number>();
+  for (const item of items) for (const term of new Set(item.terms)) df.set(term, (df.get(term) ?? 0) + 1);
+  return new Map([...df].map(([term, count]) => [term, Math.log(1 + items.length / count)]));
+};
+const coverageScore = (item: RequestedItem, terms: ReadonlySet<string>, weights: Map<string, number>): number => {
+  let total = 0, hit = 0;
+  for (const term of item.terms) { const weight = weights.get(term) ?? 1; total += weight; if (terms.has(term)) hit += weight; }
+  return total ? hit / total : 0;
+};
+
+/** Calendar dates in a text as y-m-d, and y-m for every date and month-only
+ * mention. A numeric d/m/y date gives both readings. */
+const datesIn = (text: string): Set<string> => {
+  const found = new Set<string>(), pad = (value: number) => String(value).padStart(2, "0");
+  const month = (name: string) => MONTHS.indexOf(name.slice(0, 3).toLowerCase()) + 1;
+  const add = (y: number, m: number, d?: number) => {
+    if (m < 1 || m > 12 || d !== undefined && (d < 1 || d > 31)) return;
+    found.add(`${y}-${pad(m)}`);
+    if (d !== undefined) found.add(`${y}-${pad(m)}-${pad(d)}`);
+  };
+  const name = "(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\\.?";
+  for (const m of text.matchAll(new RegExp(`\\b(\\d{1,2})(?:st|nd|rd|th)?\\s+${name}\\s+(\\d{4})\\b`, "giu"))) add(+m[3], month(m[2]), +m[1]);
+  for (const m of text.matchAll(new RegExp(`\\b${name}\\s+(\\d{1,2})(?:st|nd|rd|th)?,?\\s+(\\d{4})\\b`, "giu"))) add(+m[3], month(m[1]), +m[2]);
+  for (const m of text.matchAll(new RegExp(`\\b${name}\\s+(\\d{4})\\b`, "giu"))) add(+m[2], month(m[1]));
+  for (const m of text.matchAll(/\b(\d{4})-(\d{2})-(\d{2})\b/gu)) add(+m[1], +m[2], +m[3]);
+  for (const m of text.matchAll(/\b(\d{1,2})[./](\d{1,2})[./](\d{4})\b/gu)) { add(+m[3], +m[2], +m[1]); add(+m[3], +m[1], +m[2]); }
+  return found;
+};
+/** The checkable facts of an answer line: its dates (a full date where it
+ * gives one) and its specific figures or identifiers, leaving out bare years
+ * and anything the request itself says. */
+const factsOf = (line: string, requestTokens: ReadonlySet<string>): { dates: string[]; figures: string[] } => {
+  const text = line.replace(URLS, " "), all = [...datesIn(text)];
+  const dates = all.filter(date => date.length === 10 || !all.some(other => other.length === 10 && other.startsWith(date)));
+  const figures = [...new Set((text.match(/(?<![\p{L}\p{N}])\p{L}*\d[\p{L}\p{N}]*(?:[.,:/-]\p{N}+)*(?![\p{L}\p{N}])/gu) ?? []).map(token => token.toLowerCase()))]
+    .filter(token => token.length >= 2 && !/^(?:19|20)\d\d$/u.test(token) && !requestTokens.has(token));
+  // Names stated as the answer (two or more capitalised words after the line's
+  // label), unless the request already names them.
+  const body = text.replace(/^[\s>#*|-]*(?:\*\*)?[^:]{1,80}:(?:\*\*)?\s/u, " ");
+  for (const match of body.matchAll(/(?<![\p{L}\p{N}])\p{Lu}[\p{L}\p{N}&'’.-]*(?:\s+(?:of |de |du |für |der |the |and |& )?\p{Lu}[\p{L}\p{N}&'’.-]*)+/gu)) {
+    const name = squash(match[0]).replace(/[.]+$/u, "");
+    if (!requestTokens.has(name) && !name.split(" ").every(word => requestTokens.has(word))) figures.push(name);
+  }
+  return { dates, figures };
+};
+
+interface AnswerBlock { line: string; terms: Set<string> }
+/** Lines of an answer, each read with the heading or label it sits under. */
+const answerBlocks = (answer: string): AnswerBlock[] => {
+  const blocks: AnswerBlock[] = [];
+  let context = "";
+  for (const raw of answer.split(/\n+/u)) {
+    const line = raw.trim();
+    if (!line || /^\|[\s:|-]+\|?$/u.test(line)) continue;
+    const plain = line.replace(/\*\*|__/gu, "");
+    if (/^#{1,6}\s/u.test(line) || /^\*\*[^*]{2,160}\*\*:?$/u.test(line) || plain.length <= 120 && /:\s*$/u.test(plain)) context = plain.replace(/^#+\s*/u, "");
+    blocks.push({ line, terms: new Set(termsOf(`${context} ${plain}`)) });
+  }
+  return blocks;
+};
+/** A line in which the answer says its point is open. */
+const gapLine = (line: string): boolean => {
+  const plain = line.replace(/^[\s>#*|-]+|[\s*|]+$/gu, "").replace(/\*\*/gu, "");
+  if (tableGapRow(line) || GAP_CELL.test(plain) || OPEN_POINT.test(plain)) return true;
+  const labelled = /^(.{3,160}?)(?::|\s[—–-]\s)\s*(.+)$/u.exec(plain);
+  return !!labelled && [labelled[2], labelled[1]].some(side => GAP_CELL.test(side.replace(/`/gu, "").trim()));
+};
+const escapeRegExp = (text: string): string => text.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&");
+
+/** Each requested item's state. Without an answer: whether anything was
+ * searched or opened for it. With one: whether the answer addresses it, and
+ * whether what it says rests on a page read in this session (a page it cites,
+ * or a page that shows its dates or figures). A status or date that only a
+ * search listing or memory supports is "unsupported". */
+export function researchLedger(items: RequestedItem[], options: { answer?: string; packets: ResearchPacket[]; attempts?: ResearchAttempt[]; readKeys?: ReadonlySet<string>; request?: string }): ItemEntry[] {
+  if (!items.length) return [];
+  const weights = termWeights(items);
+  const attempts = (options.attempts ?? []).map(attempt => ({
+    label: attempt.query ? `"${attempt.query.slice(0, 80)}"` : (attempt.url ?? "").slice(0, 160),
+    terms: new Set(termsOf(attempt.query ?? (attempt.url ?? "").replace(/^https?:\/\//u, "").replace(/[/._?=&#+%-]+/gu, " "))),
+  })).filter(attempt => attempt.label);
+  const pages = options.packets.flatMap(packetPages).filter(page => page.passage.trim());
+  const readKeys = new Set([...(options.readKeys ?? []), ...pages.map(page => sourceKey(page.source))]);
+  const pageText = squash(pages.map(page => page.passage).join("\n"));
+  const pageDates = datesIn(pages.map(page => page.passage).join("\n"));
+  // What the request itself says is not evidence of an answer: its figures, identifiers and words.
+  const requestText = squash(options.request ?? items.map(item => item.text).join(" "));
+  const requestTokens = new Set([...requestText.match(/\p{L}*\d[\p{L}\p{N}]*(?:[.,:/-]\p{N}+)*/gu) ?? [], ...requestText.match(/[\p{L}\p{N}]+/gu) ?? []]);
+  const blocks = options.answer === undefined ? [] : answerBlocks(options.answer);
+  return items.map((item): ItemEntry => {
+    const tried = [...new Set(attempts.filter(attempt => coverageScore(item, attempt.terms, weights) >= 0.5).map(attempt => attempt.label))].slice(0, 4);
+    if (options.answer === undefined) return { item, state: tried.length ? "researched" : "unresearched", attempts: tried };
+    const matched = blocks.filter(block => coverageScore(item, block.terms, weights) >= 0.5);
+    if (!matched.length) return { item, state: "absent", attempts: tried };
+    if (matched.some(block => gapLine(block.line))) return { item, state: "admitted", attempts: tried };
+    const citesRead = matched.some(block => (block.line.match(URLS) ?? []).some(url => readKeys.has(sourceKey(url.replace(/[.,;:!?*]+$/u, "")))));
+    const backed = citesRead || matched.some(block => {
+      const facts = factsOf(block.line, requestTokens);
+      return facts.dates.some(date => pageDates.has(date))
+        || facts.figures.some(figure => new RegExp(`(?<![\\p{L}\\p{N}])${escapeRegExp(figure)}(?![\\p{L}\\p{N}])`, "u").test(pageText));
+    });
+    return { item, state: backed ? "answered" : "unsupported", attempts: tried };
+  });
+}
+
+/** Links an answer cites that this session saw only listed (in search results
+ * or among a page's links) and never opened: what it says from them rests on a title. */
+export function unreadCitations(answer: string, seenLinks: ReadonlySet<string>, readKeys: ReadonlySet<string>): string[] {
+  const unread: string[] = [];
+  for (const raw of answer.match(URLS) ?? []) {
+    const url = raw.replace(/[.,;:!?*]+$/u, ""), key = sourceKey(url);
+    if (seenLinks.has(key) && !readKeys.has(key) && !unread.includes(url)) unread.push(url);
+  }
+  return unread.slice(0, 12);
+}
+
+const isOpen = (entry: ItemEntry): boolean => entry.state !== "answered" && entry.state !== "researched";
+export const openItems = (entries: ItemEntry[]): ItemEntry[] => entries.filter(isOpen);
+
+/** The model-facing state of the requested items, those nothing was done for
+ * first, or undefined when nothing is open. */
+export function ledgerGuidance(entries: ItemEntry[], unread: string[] = [], maxChars = 2400): string | undefined {
+  const open = entries.filter(isOpen);
+  if (!open.length && !unread.length) return undefined;
+  const line = (entry: ItemEntry) => `- ${entry.item.text}${entry.attempts.length ? ` (tried: ${entry.attempts.join("; ")})` : ""}`;
+  const groups: Array<[string, ItemEntry[]]> = [
+    ["Requested items nothing has been searched or opened for yet:", open.filter(entry => (entry.state === "unresearched" || entry.state === "absent") && !entry.attempts.length)],
+    ["Requested items the answer does not address yet:", open.filter(entry => entry.state === "absent" && entry.attempts.length > 0)],
+    ["Requested items the answer leaves open:", open.filter(entry => entry.state === "admitted")],
+    ["Requested items stated without a page read in this session that shows them (a status or date needs the issuing body's own page):", open.filter(entry => entry.state === "unsupported")],
+  ];
+  const parts: string[] = [];
+  for (const [title, group] of groups) if (group.length) parts.push(`${title}\n${group.map(line).join("\n")}`);
+  if (unread.length) parts.push(`Cited but never opened (only listed in results or links); open each before stating what it says:\n${unread.map(url => `- ${url}`).join("\n")}`);
+  let text = `${entries.length} items requested, ${entries.length - open.length} settled.\n${parts.join("\n")}`;
+  if (text.length > maxChars) text = `${text.slice(0, maxChars - 2).replace(/\n[^\n]*$/u, "")}\n…`;
+  return text;
+}
+
+/** For the reader: the requested items the delivered answer does not cover,
+ * and requested statuses or dates it states without a page read in this
+ * session. A short honest line per item beats silence on it. */
+export function coverageNote(entries: ItemEntry[]): string | undefined {
+  const absent = entries.filter(entry => entry.state === "absent");
+  const unconfirmed = entries.filter(entry => entry.state === "unsupported" && entry.item.timed);
+  if (!absent.length && !unconfirmed.length) return undefined;
+  return ["Requested points this answer does not settle:",
+    ...absent.map(entry => `- ${entry.item.text}: not answered; ${entry.attempts.length ? `the sources found for it (checked: ${entry.attempts.join("; ")}) did not settle it` : "it was not researched in the time available"}.`),
+    ...unconfirmed.map(entry => `- ${entry.item.text}: the status or date given above was not read on a source page in this investigation; treat it as unverified.`)].join("\n");
 }
