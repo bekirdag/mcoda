@@ -56,7 +56,7 @@ import { createDeterministicTools } from "../tools/deterministic/DeterministicTo
 import { createDocumentTools } from "../tools/documents/DocumentTools.js";
 import { completeTestFiles, createVitestTool } from "../tools/verification/VitestTool.js";
 import { createCodeRunTool } from "../tools/verification/CodeRunTool.js";
-import { backedByExecutedCode, decideReview, numericProvenance, requestNeedsComputation, answerValues, backingOf, type ExecutedResult, type ProvenanceReport } from "./NumericProvenance.js";
+import { backedByExecutedCode, decideReview, numericProvenance, requestNeedsComputation, answerValues, backingOf, compareCrossCheck, crossCheckFields, keyedValues, normalizedKey, type CrossCheckReport, type ExecutedResult, type ProvenanceReport } from "./NumericProvenance.js";
 import { createAdesTool } from "../tools/entities/AdesTool.js";
 import { createTnlTool } from "../tools/research/TnlTool.js";
 import { retrieveTools } from "../tools/ToolRetrieval.js";
@@ -245,6 +245,14 @@ export const provenanceGuidance = (report: ProvenanceReport): string => {
   ];
   return `Not delivered yet: these values are not supported by what was executed in this session:\n${lines.join("\n")}\nCompute each listed value with executed code using the complete method the request describes (run_code with python or javascript, printing every value; calculate for closed-form arithmetic). Where runs disagree, do not trust the later one by default: check which program handles every rule and case the request states, and rerun that one. Check results with an identity where one applies (counts add up to the number of events, probabilities sum to 1, Little's law). A value obtained from executed results by rounding or a unit conversion is fine; keep it. Then deliver the complete answer again in the requested format.`;
 };
+/** What the model is asked before a short numeric answer is delivered: a second
+ * program by a different method, printing each answer field by name. Provenance
+ * (.43) and the tool-less equation review cannot catch a program that models the
+ * request wrongly: the first only sees that the value was printed, the second
+ * re-derives the same formulation from the same receipts. */
+export const crossCheckGuidance = (fields: string[]): string => `Not delivered yet: check your values with an independent method before delivery. Write one new run_code program (python or javascript) that does not reuse your earlier programs, expressions or intermediate results, and derive each value again from the request's own inputs by a different route: a direct simulation or brute-force enumeration against your closed form (or a closed form against your simulation), a different formulation of the same quantity (another way to set up and solve the system, the reverse or inverse relation, stepping numerically along the path instead of a formula), and the limiting, symmetric or conservation cases the request implies. Re-read the request's rules and tables and map every entry again from the request text, not from your earlier code. Print each value on its own line as \`name = value\`, with the same sign and unit as in your answer, using exactly these names: ${fields.slice(0, 24).join(", ")}. For a simulation also print \`name_stderr = <standard error>\`. If the check disagrees with a value, find which of the two methods mishandles a rule of the request, correct it and run it again; never average the two. Then deliver the complete answer in the requested format.`;
+/** What the model is asked when its independent check disagrees with its answer. */
+export const crossCheckDisputeGuidance = (report: CrossCheckReport): string => `Not delivered yet: your independent check disagrees with your answer:\n${report.disagreed.slice(0, 12).map(item => `- ${item.field}: your answer ${item.drafted}; the check printed ${item.checked}${item.stderr !== undefined ? ` (standard error ${item.stderr})` : ""} (run ${item.seq})`).join("\n")}\nAt least one of the two methods mishandles the request. Do not pick one by default. Re-read the request's rules, inputs and tables; test each program on a limiting or hand-checkable case whose answer you know (a single step, a zero or symmetric input, swapped endpoints); find the step that is wrong (a mis-mapped table row, a direction or offset applied twice, the wrong source or boundary condition, a sign) and fix it. Run the corrected program and deliver the values it prints. If the only difference is a simulation's sampling error (within about three standard errors), keep the exact value. Then deliver the complete answer in the requested format.`;
 /** The request's explicit length limit, as written ("at most 300 words"), if it sets one. */
 export const explicitLengthLimit = (request: string): string | undefined => {
   const unit = "(?:words?|characters?|chars|sentences?|paragraphs?|lines?|bullets?|bullet points?|pages?)";
@@ -2641,7 +2649,11 @@ export class SessionController {
     const executedResults: ExecutedResult[] = [];
     // One reconcile turn each: computing an unexecuted answer, tying delivered
     // values to executed results, and settling values the equation review disputes.
-    const reconciles = { compute: 0, provenance: 0, review: 0 };
+    // crossCheck: one independent-method run before delivery; crossDispute: one
+    // turn to settle a disagreement between that run and the answer.
+    const reconciles = { compute: 0, provenance: 0, review: 0, crossCheck: 0, crossDispute: 0 };
+    // Sequence number of the last executed result before the cross-check was requested.
+    let crossCheckMark: number | undefined;
     let calculationAuditDone = false, finalizingNow = false;
     let pendingReconcile: string | undefined;
     let codeDriftReminders = 0;
@@ -2887,6 +2899,9 @@ export class SessionController {
     };
     const auditAnswer = async (draft: InteractionDecision, outputTokens?: number, outputLimited = false): Promise<InteractionDecision> => {
       const decision = await completeCutOff(draft, outputTokens, outputLimited);
+      // The delivered values against the independent check, also when the last
+      // answer came while finalizing (no numeric guidance then).
+      if (crossCheckMark !== undefined && decision.mode === "answer") await recordCrossCheck(decision);
       // The equation review rebuilds a short quantitative answer from its inputs.
       // Given a long design it deleted every figure without a receipt and grew
       // the text until it was cut off, so long prose goes to the consistency
@@ -2894,7 +2909,8 @@ export class SessionController {
       // Every value printed or returned by a program that ran: a tool-less review
       // cannot add evidence to that, only replace executed values with a hand trace.
       const verifiedDraft = decision.mode === "answer" && backedByExecutedCode(decision.reply, prompt, executedResults);
-      if (verifiedDraft && calculationEvidence.length) await this.emit("calculation_answer_audit_skipped", { reason: "verified_by_executed_code", draftSha256: hash(decision.reply) }, false);
+      // Also when program output is the only evidence (no calculator receipt), so the skipped review is visible.
+      if (verifiedDraft && (calculationEvidence.length || !/```/.test(decision.reply))) await this.emit("calculation_answer_audit_skipped", { reason: "verified_by_executed_code", evidence: calculationEvidence.length ? "code_and_calculation" : "code_only", crossCheck: crossCheckMark === undefined ? "not_run" : "run", draftSha256: hash(decision.reply) }, false);
       // One review per turn: after a reconcile turn the values rest on what was executed for it.
       if (decision.mode === "answer" && !researchEvidence.length && calculationEvidence.length && !executedAnswerCode.length && !verifiedDraft && !longProse(decision) && !calculationAuditDone) {
         calculationAuditDone = true;
@@ -3024,6 +3040,54 @@ export class SessionController {
       if (adaptive) enableToolGuidance();
       return true;
     };
+    /** Independent-method check. After provenance: a computed answer is checked once by a second executed
+     * program that uses a different method, compared by field name and sign; a
+     * disagreement goes back once to be settled. Applies whatever the evidence
+     * (run_code only, calculator only, both), since none of it shows that the
+     * first program models the request. Order matters: provenance first (the
+     * .43 reconciles are unchanged), the check only on an answer it let through. */
+    let crossCheckRecorded: string | undefined;
+    /** Compare an answer with the check runs and record the outcome once per answer text. */
+    const recordCrossCheck = async (decision: InteractionDecision): Promise<CrossCheckReport> => {
+      const checks = executedResults.filter(result => result.seq > (crossCheckMark ?? Infinity));
+      const report = compareCrossCheck(decision.reply, prompt, checks);
+      const sha = hash(decision.reply);
+      if (sha !== crossCheckRecorded) {
+        crossCheckRecorded = sha;
+        await this.emit("numeric_cross_check", { runs: checks.length, fields: report.fields.length, agreed: report.agreed.length, missing: report.missing.length,
+          disagreed: report.disagreed.map(item => item.field).slice(0, 16) }, false);
+      }
+      return report;
+    };
+    const independentCheck = async (decision: InteractionDecision): Promise<string | undefined> => {
+      if (!requestNeedsComputation(prompt)) return undefined;
+      if (crossCheckMark === undefined) {
+        const fields = crossCheckFields(decision.reply, prompt);
+        if (!fields.length) return undefined;
+        if (!permitted("run_code") || !registry.list().some(tool => tool.name === "run_code")) {
+          await this.emit("numeric_cross_check_skipped", { reason: "run_code_unavailable", fields: fields.length }, false);
+          return undefined;
+        }
+        if (!canReconcile("crossCheck")) {
+          await this.emit("numeric_cross_check_skipped", { reason: reconciles.crossCheck ? "already_requested" : "no_time_or_tools", fields: fields.length }, false);
+          return undefined;
+        }
+        reconciles.crossCheck++; heldDraft = decision;
+        crossCheckMark = executedResults.at(-1)?.seq ?? 0;
+        await this.emit("numeric_cross_check_requested", { fields: fields.length, receipts: executedResults.length, draftSha256: hash(decision.reply) }, false);
+        await this.emit("interaction_progress", { message: "Checking the computed values with an independent method" }, false);
+        return crossCheckGuidance(fields.map(item => item.key!));
+      }
+      const report = await recordCrossCheck(decision);
+      if (!report.disagreed.length || reconciles.crossDispute) return undefined;
+      if (!canReconcile("crossDispute")) {
+        await this.emit("numeric_cross_check_unresolved", { reason: "no_time_or_tools", fields: report.disagreed.map(item => item.field).slice(0, 16) }, false);
+        return undefined;
+      }
+      reconciles.crossDispute++; heldDraft = decision;
+      await this.emit("numeric_reconcile_requested", { reason: "independent_check_disagrees", fields: report.disagreed.length }, false);
+      return crossCheckDisputeGuidance(report);
+    };
     /** Before a short numeric answer is delivered: a computational request with
      * nothing executed is sent back once to compute; values that no executed
      * result shows, or on which executed runs disagree, are sent back once to be
@@ -3037,13 +3101,20 @@ export class SessionController {
         await this.emit("numeric_reconcile_requested", { reason: "computation_without_execution" }, false);
         return "Not delivered yet: this request asks for computed values, and nothing has been computed or executed in this session. Compute them with an executed method: run_code (python or javascript; print every requested value) for simulations, event traces, enumerations, recurrences and searches, or calculate for closed-form arithmetic. Check the result against the request (counts add up to the number of events, each case is handled, probabilities sum to 1). Then deliver the answer in the requested format. If the request forbids tools or code, deliver your answer unchanged.";
       }
-      const report = numericProvenance(decision.reply, prompt, executedResults);
+      const checked = numericProvenance(decision.reply, prompt, executedResults);
+      // Once the independent check ran, a field it printed differs from the first
+      // program's run by design whenever the check found an error: that field is
+      // judged by the cross-check comparison (with simulation error and one
+      // dispute turn), not reopened as a conflict between runs.
+      const crossPrinted = crossCheckMark === undefined ? undefined
+        : new Set(executedResults.filter(result => result.seq > crossCheckMark!).flatMap(result => [...keyedValues(result.text).keys()]));
+      const report = crossPrinted?.size ? { ...checked, conflicts: checked.conflicts.filter(item => !crossPrinted.has(normalizedKey(item.key))) } : checked;
       if (!report.values.length || report.values.length > 60 || !report.json && decision.reply.length > 4000) return undefined;
       await this.emit("numeric_provenance_checked", { values: report.values.length, unbacked: report.unbacked.length, conflicts: report.conflicts.length, receipts: executedResults.length }, false);
-      if (!report.unbacked.length && !report.conflicts.length) return undefined;
+      if (!report.unbacked.length && !report.conflicts.length) return independentCheck(decision);
       if (!canReconcile("provenance")) {
         await this.emit("numeric_provenance_unresolved", { reason: reconciles.provenance ? "already_reconciled" : "no_time_or_tools", fields: [...report.unbacked.map(item => item.key ?? item.path), ...report.conflicts.map(item => item.key)].slice(0, 16) }, false);
-        return undefined;
+        return independentCheck(decision);
       }
       reconciles.provenance++; heldDraft = decision;
       await this.emit("numeric_reconcile_requested", { reason: "values_without_executed_support", unbacked: report.unbacked.length, conflicts: report.conflicts.length }, false);

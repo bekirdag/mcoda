@@ -1906,8 +1906,11 @@ test("delivered values that no executed run shows, or that a later reduced rerun
     return reply(reconciled);
   } }, numericConfig());
   assert.equal((await controller.interact(prompt)).content, reconciled);
-  assert.equal(calls, 5);
+  // Call 6 is the independent-method check of the reconciled values; the model ran none, so the answer stands.
+  assert.equal(calls, 6);
   assert.deepEqual(events.filter(e => e.type === "numeric_reconcile_requested").map(e => e.data.reason), ["values_without_executed_support"]);
+  assert.equal(events.filter(e => e.type === "numeric_cross_check_requested").length, 1);
+  assert.deepEqual(events.filter(e => e.type === "numeric_cross_check").map(e => e.data.runs), [0]);
 });
 
 test("a computational request answered with no tool call is sent back once to compute", async t => {
@@ -1951,6 +1954,61 @@ test("values printed by executed code skip the tool-less review; a review cannot
   assert.equal((await controller.interact(prompt)).content, draft);
   assert.equal(reviews, 0);
   assert.equal(events.find(e => e.type === "calculation_answer_audit_skipped")?.data.reason, "verified_by_executed_code");
+});
+
+test("a program-only answer is checked by a second method; a disagreeing field goes back once and the corrected value is delivered", sandboxed, async t => {
+  // Fresh variant: a great-circle route whose program reported the bearing of the
+  // reverse leg as the arrival bearing. Every value is printed by code, so
+  // provenance passes and the tool-less review never runs.
+  const prompt = "A ship follows the great-circle route from 35.0 N, 140.0 E to 21.3 N, 157.9 W. Compute its initial bearing and its final (arrival) bearing in degrees, rounded to 2 decimal places. Return JSON with initialBearing and finalBearing.";
+  const corrected = '{"initialBearing": 86.70, "finalBearing": 118.63}';
+  let calls = 0, reviews = 0;
+  const { controller, events } = await fixture(t, { name: "fixture", supportsToolCalls: true, generate: async request => {
+    calls++;
+    if (request.toolChoice === "none") { reviews++; return reply(corrected); }
+    if (calls === 1) return runPython("route", ["initial bearing = 86.70", "final bearing = 298.63"]);
+    if (calls === 2 || calls === 4) return reply('{"initialBearing": 86.70, "finalBearing": 298.63}');
+    if (calls === 3) {
+      const guidance = request.messages.at(-1)!.content;
+      assert.match(guidance, /independent method/);
+      assert.match(guidance, /initialBearing, finalBearing/);
+      assert.ok(request.tools?.some(tool => tool.name === "run_code"));
+      return runPython("check", ["initialBearing = 86.7012", "finalBearing = 118.6297"]);
+    }
+    if (calls === 5) {
+      const guidance = request.messages.at(-1)!.content;
+      assert.match(guidance, /finalBearing: your answer 298\.63; the check printed 118\.6297/);
+      assert.doesNotMatch(guidance, /initialBearing: your answer/);
+      return runPython("fixed", ["initial bearing = 86.70", "final bearing = 118.63"]);
+    }
+    return reply(corrected);
+  } }, numericConfig());
+  assert.equal((await controller.interact(prompt)).content, corrected);
+  assert.equal(calls, 6); assert.equal(reviews, 0);
+  assert.deepEqual(events.filter(e => e.type === "numeric_reconcile_requested").map(e => e.data.reason), ["independent_check_disagrees"]);
+  assert.deepEqual(events.filter(e => e.type === "numeric_cross_check").map(e => e.data.disagreed), [["finalBearing"], []]);
+  // The skipped tool-less review is visible even though no calculator ran.
+  assert.equal(events.find(e => e.type === "calculation_answer_audit_skipped")?.data.evidence, "code_only");
+});
+
+test("a simulation check that agrees within its standard error lets the calculated answer through", sandboxed, async t => {
+  // Fresh variant: a three-dice game paid by the number of sixes.
+  const prompt = "You roll three fair dice and are paid by the number of sixes: none loses the 1 unit stake, one six wins 1, two sixes win 2, three sixes win 10. Calculate the expected net result per 1 unit bet to 4 decimal places. Return JSON with expectedNet.";
+  const draft = '{"expectedNet": -0.0463}';
+  let calls = 0;
+  const { controller, events } = await fixture(t, { name: "fixture", supportsToolCalls: true, generate: async request => {
+    calls++;
+    if (request.toolChoice === "none") return reply(draft);
+    if (calls === 1) return { ...reply(""), toolCalls: [{ id: "ev", name: "calculate", args: { expression: "(-125 + 75 + 2*15 + 10*1)/216" } }] };
+    if (calls === 3) {
+      assert.match(request.messages.at(-1)!.content, /expectedNet[\s\S]*name_stderr/);
+      return runPython("sim", ["expectedNet = -0.0458", "expectedNet_stderr = 0.0011"]);
+    }
+    return reply(draft);
+  } }, numericConfig());
+  assert.equal((await controller.interact(prompt)).content, draft);
+  assert.equal(events.filter(e => e.type === "numeric_reconcile_requested").length, 0);
+  assert.deepEqual(events.filter(e => e.type === "numeric_cross_check").map(e => [e.data.agreed, e.data.disagreed]), [[1, []]]);
 });
 
 test("a review's correction of an unexecuted value is kept while the executed value is restored", sandboxed, async t => {

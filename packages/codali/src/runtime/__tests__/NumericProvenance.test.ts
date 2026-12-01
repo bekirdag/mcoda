@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { answerValues, backedByExecutedCode, backingOf, decideReview, keyedValues, numericProvenance, requestNeedsComputation, type ExecutedResult } from "../NumericProvenance.js";
+import { answerValues, backedByExecutedCode, backingOf, compareCrossCheck, crossCheckFields, decideReview, keyedValues, numericProvenance, requestNeedsComputation, type ExecutedResult } from "../NumericProvenance.js";
 
 const code = (seq: number, text: string): ExecutedResult => ({ seq, tool: "run_code", kind: "code", text });
 const calc = (seq: number, text: string): ExecutedResult => ({ seq, tool: "calculate", kind: "calculation", text });
@@ -135,4 +135,39 @@ test("ordinary chat with versions and dates is not a computation, and labels are
   assert.equal(requestNeedsComputation("A coin lands heads with p = 0.3, 0.5, 0.7 or 0.9. Give the expected number of tosses until two heads in a row."), true);
   const prose = answerValues("In the 3rd quarter, in 2024, on 2024-05-01 at 10:30, TLS 1.3 and HTTP/2 cut handshakes (v2.4.1); mean latency: 42.5 ms.");
   assert.deepEqual(prose.values.map(item => item.token), ["42.5"]);
+});
+
+test("an independent check is compared with the answer by field name and sign, not by any matching number", () => {
+  // Fresh variant: a resistor ladder whose answer reuses the corner solution for
+  // an interior pair. Both numbers occur in some run, so value-level provenance
+  // passes; the check program names the fields and disagrees on one.
+  const prompt = "A ladder of 6 rungs with 2 ohm rungs and 1 ohm rail segments. Compute the resistance between interior nodes 3 and 4 and between the two left corners, to 4 decimal places.";
+  const answer = '{"interiorResistance": 1.2361, "cornerResistance": 1.2361, "rungs": 6}';
+  assert.equal(numericProvenance(answer, prompt, [code(1, "corner resistance = 1.2361\nv = -1.2361\n")]).unbacked.length, 0);
+  const report = compareCrossCheck(answer, prompt, [code(2, "interiorResistance = 0.8944\ncornerResistance = 1.23607\n")]);
+  // The restated input (6 rungs) is not a field to check.
+  assert.deepEqual(report.fields, ["interiorResistance", "cornerResistance"]);
+  assert.deepEqual(report.agreed, ["cornerResistance"]);
+  assert.deepEqual(report.disagreed.map(item => [item.field, item.drafted, item.checked]), [["interiorResistance", "1.2361", 0.8944]]);
+  // A sign flip is a disagreement; a named unit factor is not; an unprinted field is missing.
+  const signed = compareCrossCheck('{"netCurrent": 2.4, "loadPercent": 72.5, "peakPower": 31.2}', "", [code(3, "net current = -2.4\nload percent = 0.725\n")]);
+  assert.deepEqual(signed.disagreed.map(item => item.field), ["netCurrent"]);
+  assert.deepEqual(signed.agreed, ["loadPercent"]);
+  assert.deepEqual(signed.missing, ["peakPower"]);
+  // A simulation agrees within four printed standard errors, not without one, and not far outside them.
+  assert.deepEqual(compareCrossCheck('{"expectedNet": -0.0463}', "", [code(4, "expectedNet = -0.0458\nexpectedNet_stderr = 0.0011")]).agreed, ["expectedNet"]);
+  assert.equal(compareCrossCheck('{"expectedNet": -0.0463}', "", [code(4, "expectedNet = -0.0458")]).disagreed.length, 1);
+  assert.equal(compareCrossCheck('{"expectedNet": -0.0463}', "", [code(4, "expectedNet = -0.0298\nexpectedNet_stderr = 0.0011")]).disagreed.length, 1);
+  // A label used twice cannot be bound to one printed value.
+  assert.deepEqual(crossCheckFields('{"legs": [{"bearing": 86.7}, {"bearing": 118.63}]}', ""), []);
+});
+
+test("a run that names the delivered quantity backs it only with the same sign", () => {
+  // Fresh variant: the voltage across a bridge printed negative, delivered positive.
+  const prompt = "Compute the bridge voltage and the supply current for R1 = 120, R2 = 330, R3 = 470, R4 = 220 at 12 V.";
+  const named = numericProvenance('{"bridgeVoltage": 3.1736}', prompt, [code(1, "bridge voltage = -3.1736\n")]);
+  assert.deepEqual(named.conflicts.map(item => item.key), ["bridgeVoltage"]);
+  // An unnamed printed value still backs a magnitude (old behaviour kept).
+  const unnamed = numericProvenance('{"bridgeVoltage": 3.1736}', prompt, [code(1, "-3.1736\n")]);
+  assert.equal(unnamed.unbacked.length + unnamed.conflicts.length, 0);
 });
