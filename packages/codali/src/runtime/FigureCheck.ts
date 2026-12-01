@@ -101,9 +101,18 @@ export function parseConflictClaims(text: string, draft: string): ConflictClaim[
 // different odd factor: a dimensionally consistent expression rescales exactly
 // as its stated unit does; adding milliseconds to bytes, or one rate to a
 // count, does not.
-type Dims = Partial<Record<"byte" | "time" | "money" | "length" | "energy", number>>;
+// Counted things ("files", "users/file") are dimensionless by default; with
+// `counts` each counted noun is its own dimension ("#file"), so a per-file
+// figure computed by dividing by users fails the check.
+type Dims = Record<string, number>;
 interface UnitValue { factor: number; dims: Dims; }
-const RESCALE: Record<keyof Dims, number> = { byte: 7.3, time: 3.1, money: 5.7, length: 2.3, energy: 1.9 };
+const RESCALE: Record<string, number> = { byte: 7.3, time: 3.1, money: 5.7, length: 2.3, energy: 1.9 };
+/** A rescale factor per counted noun, distinct from the physical ones. */
+const countRescale = (key: string): number => { let hash = 7; for (const char of key) hash = (hash * 31 + char.codePointAt(0)!) % 1_000_003; return 1.07 + (hash % 9973) / 4111; };
+/** Words that name no counted thing. */
+const NOT_COUNTED = new Set(["x", "times", "ratio", "fraction", "factor", "count", "counts", "each", "ea", "unit", "units", "percent", "pct", "share", "probability", "prob"]);
+/** "Files" and "file" are the same counted thing. */
+const countKey = (word: string): string => { const lower = word.toLowerCase(); return `#${lower.length > 3 && /[^s]s$/u.test(lower) ? lower.slice(0, -1) : lower}`; };
 const DECIMAL: Record<string, number> = { "": 1, k: 1e3, K: 1e3, M: 1e6, G: 1e9, T: 1e12, P: 1e15, E: 1e18 };
 const BINARY: Record<string, number> = { Ki: 1024, Mi: 1024 ** 2, Gi: 1024 ** 3, Ti: 1024 ** 4, Pi: 1024 ** 5 };
 const TIME: Record<string, number> = { ns: 1e-9, us: 1e-6, "µs": 1e-6, ms: 1e-3, s: 1, sec: 1, secs: 1, second: 1, seconds: 1, min: 60, mins: 60, minute: 60, minutes: 60,
@@ -116,7 +125,7 @@ const SCALE: Record<string, number> = { k: 1e3, K: 1e3, thousand: 1e3, thousands
   bn: 1e9, billion: 1e9, billions: 1e9, tn: 1e12, trillion: 1e12, trillions: 1e12 };
 /** How a bare "B" reads: bytes when the expression or stated unit deals in data, a billion otherwise. */
 type BareB = "bytes" | "billion";
-const unitToken = (raw: string, bareB: BareB = "bytes"): UnitValue | undefined => {
+const unitToken = (raw: string, bareB: BareB = "bytes", counts = false): UnitValue | undefined => {
   const token = raw.trim();
   if (!token || /^\d+(?:\.\d+)?$/u.test(token)) return token ? { factor: Number(token), dims: {} } : undefined;
   if (token === "%") return { factor: 0.01, dims: {} };
@@ -143,45 +152,49 @@ const unitToken = (raw: string, bareB: BareB = "bytes"): UnitValue | undefined =
   const power = /^(k|M|G)?W$/u.exec(token);
   if (power) return { factor: DECIMAL[power[1] ?? ""], dims: { energy: 1, time: -1 } };
   // Anything else is a counted thing (cores, devices, requests, rows): no dimension.
-  return /^[\p{L}][\p{L}\p{N}_.'-]{0,30}$/u.test(token) ? { factor: 1, dims: {} } : undefined;
+  if (!/^[\p{L}][\p{L}\p{N}_.'-]{0,30}$/u.test(token)) return undefined;
+  return counts && !NOT_COUNTED.has(token.toLowerCase()) ? { factor: 1, dims: { [countKey(token)]: 1 } } : { factor: 1, dims: {} };
 };
 
 /** Parse a unit such as "MB/s", "core-h", "$/month", "GB/day/worker", "1/h". */
-export const parseUnit = (unit: string | undefined, bareB: BareB = "bytes"): UnitValue | undefined => {
+export const parseUnit = (unit: string | undefined, bareB: BareB = "bytes", counts = false): UnitValue | undefined => {
   if (unit === undefined || !unit.trim()) return { factor: 1, dims: {} };
-  const text = unit.trim().replace(/\bper\b/giu, "/").replace(/\s*\/\s*/gu, "/");
+  let text = unit.trim().replace(/\bper\b/giu, "/").replace(/\s*\/\s*/gu, "/");
+  // A counted noun phrase is its last noun: "closing readers" counts readers.
+  if (counts) text = text.replace(/(?:\p{L}+\s+)+(?=\p{L}+)/gu, "");
   let factor = 1; const dims: Dims = {};
   const parts = text.split("/");
   for (const [index, part] of parts.entries()) {
     const sign = index === 0 ? 1 : -1;
     for (const piece of part.split(/[*·×]|(?<=\p{L})-(?=\p{L})|\s+/u).filter(Boolean)) {
       const power = /^(.*?)\^?([23])$/u.exec(piece);
-      const [base, exponent] = power && unitToken(power[1], bareB) && !/^\d+$/u.test(piece) ? [power[1], Number(power[2])] : [piece, 1];
-      const value = unitToken(base, bareB);
+      const [base, exponent] = power && unitToken(power[1], bareB, counts) && !/^\d+$/u.test(piece) ? [power[1], Number(power[2])] : [piece, 1];
+      const value = unitToken(base, bareB, counts);
       if (!value) return undefined;
       factor *= value.factor ** (sign * exponent);
-      for (const [key, count] of Object.entries(value.dims) as Array<[keyof Dims, number]>) dims[key] = (dims[key] ?? 0) + sign * exponent * count;
+      for (const [key, count] of Object.entries(value.dims)) dims[key] = (dims[key] ?? 0) + sign * exponent * count;
     }
   }
   return { factor, dims };
 };
-const rescale = (dims: Dims): number => (Object.entries(dims) as Array<[keyof Dims, number]>).reduce((product, [key, count]) => product * RESCALE[key] ** count, 1);
+const rescale = (dims: Dims): number => Object.entries(dims).reduce((product, [key, count]) => product * (RESCALE[key] ?? countRescale(key)) ** count, 1);
 
 const QUANTITY = /(\d[\d,]*(?:\.\d+)?(?:e[-+]?\d+)?|\.\d+)\s*\[([^\][]{1,40})\]/giu;
 const HAS_QUANTITY = new RegExp(QUANTITY.source, "iu");
 const evaluate = (expression: string): number => evaluateCalculation(expression.replace(/(\d),(?=\d{3}\b)/gu, "$1"), { onInexactInteger: () => undefined });
 
 /** Evaluate an expression whose inputs may carry units, in `unit`. Throws when
- * a unit is unknown or the dimensions do not agree with `unit`. */
-export function evaluateWithUnits(expression: string, unit?: string): number {
+ * a unit is unknown or the dimensions do not agree with `unit`. With `counts`,
+ * counted things are dimensions too ([files] is not [users]). */
+export function evaluateWithUnits(expression: string, unit?: string, counts = false): number {
   // A bare [B] is bytes only when some other unit here is a data unit.
   const units = [...expression.matchAll(QUANTITY)].map(match => match[2].trim()).concat(unit?.trim() ? [unit.trim()] : []);
   const bareB: BareB = units.some(text => text !== "B" && (parseUnit(text)?.dims.byte ?? 0) !== 0) ? "bytes" : "billion";
-  const target = parseUnit(unit, bareB);
+  const target = parseUnit(unit, bareB, counts);
   if (!target) throw new Error(`unknown unit ${unit}`);
   if (!HAS_QUANTITY.test(expression)) return evaluate(expression);
   const substitute = (scaled: boolean) => expression.replace(QUANTITY, (_whole, number: string, raw: string) => {
-    const value = parseUnit(raw, bareB);
+    const value = parseUnit(raw, bareB, counts);
     if (!value) throw new Error(`unknown unit ${raw}`);
     return `(${number.replace(/,/gu, "")}*${value.factor * (scaled ? rescale(value.dims) : 1)})`;
   });
