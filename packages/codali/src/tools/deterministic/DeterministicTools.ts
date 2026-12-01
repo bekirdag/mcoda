@@ -15,7 +15,7 @@ const scalar: ToolSchemaDefinition = { type: ["string", "number", "boolean", "nu
 const schemas: Record<string, ToolInputSchema> = {
   decimal_calculate: object({ operation: choices("add", "subtract", "multiply", "divide", "pow", "sqrt", "abs", "round"),
     values: array(string(512), 64, 1), precision: { type: "integer", minimum: 1, maximum: 200 }, places: { type: "integer", minimum: 0, maximum: 200 } }, ["operation", "values"]),
-  numerical_calculate: object({ operation: choices("det", "inv", "multiply", "transpose", "lusolve", "mean", "median", "std", "sum", "dot", "cross"), args: array(jsonValue, 2, 1) }, ["operation", "args"]),
+  numerical_calculate: object({ operation: choices("det", "inv", "multiply", "transpose", "lusolve", "mean", "median", "std", "sum", "dot", "cross"), args: array(jsonValue, 64, 1) }, ["operation", "args"]),
   validate_json: object({ schema: jsonValue, data: jsonValue }, ["schema", "data"]),
   symbolic_math: object({ operation: choices("simplify", "factor", "expand", "differentiate", "integrate", "solve"), expression: string(), symbols: array(identifier, 16), variable: identifier }, ["operation", "expression", "symbols"]),
   solve_constraints: object({ variables: { type: "object", additionalProperties: true }, constraints: array(string(), 64, 1) }, ["variables", "constraints"]),

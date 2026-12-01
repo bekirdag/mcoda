@@ -49,7 +49,16 @@ function decimalOperation(a) {
 }
 function numericalOperation(a) {
   const functions = { det, inv, multiply, transpose, lusolve, mean, median, std, sum, dot, cross };
-  if (!Object.hasOwn(functions, a.operation) || !Array.isArray(a.args) || !a.args.length || a.args.length > 2) throw Error('Unsupported numerical operation or operand count');
+  // args is the function's argument list. Say which list each operation takes:
+  // matrix rows passed as separate args were refused three times in one case (cycle 8).
+  const shapes = { det: [1, 'args: [A], A a square matrix as an array of rows'], inv: [1, 'args: [A], A a square matrix as an array of rows'],
+    transpose: [1, 'args: [A], A a matrix as an array of rows'], multiply: [2, 'args: [X, Y], two matrices or a matrix and a vector'],
+    lusolve: [2, 'args: [A, b], A the square coefficient matrix as an array of rows and b the right-hand-side vector, e.g. [[[2,1],[1,3]],[3,5]]'],
+    dot: [2, 'args: [x, y], two vectors of equal length'], cross: [2, 'args: [x, y], two 3-element vectors'],
+    mean: [1, 'args: [values], one array of numbers'], median: [1, 'args: [values], one array of numbers'], std: [1, 'args: [values], one array of numbers'], sum: [1, 'args: [values], one array of numbers'] };
+  if (!Object.hasOwn(functions, a.operation)) throw Error(`Unsupported numerical operation ${JSON.stringify(String(a.operation).slice(0, 40))}; use one of ${Object.keys(functions).join(', ')}`);
+  const [arity, shape] = shapes[a.operation];
+  if (!Array.isArray(a.args) || !a.args.length || a.args.length > 2 || arity === 2 && a.args.length !== 2) throw Error(`${a.operation} takes ${shape}; got ${Array.isArray(a.args) ? a.args.length : 0} argument(s)`);
   let cells = 0;
   const check = (v, depth = 0) => {
     if (Array.isArray(v) && depth < 2 && v.length > 0 && v.length <= 64) { v.forEach(x => check(x, depth + 1)); return; }

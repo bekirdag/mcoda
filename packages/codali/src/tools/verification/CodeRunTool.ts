@@ -44,7 +44,7 @@ export interface CodeRunOptions {
 export const RUN_SETTLE_GRACE_MS = 30_000;
 export const createCodeRunTool = (options: CodeRunOptions = {}): ToolDefinition => ({
   name: "run_code", capability: "verification", readOnly: true,
-  description: "Run a self-contained Python 3 or JavaScript (Node ES module) program offline and return its printed stdout, stderr and exit code; use it to compute, simulate or enumerate and print the results. A crash still returns what was printed. Standard library only; no input, network, workspace or credentials.",
+  description: "Run a self-contained Python 3 or JavaScript (Node ES module) program offline and return its printed stdout, stderr and exit code; use it to compute, simulate or enumerate and print the results. A crash still returns what was printed. Standard library only; no input, network, workspace or credentials. Each call starts in an empty sandbox and no file persists after it, so a program that only saves source code tests nothing: define and check the code in the same program.",
   inputSchema: { type: "object", properties: {
     language: { type: "string", enum: ["python", "javascript"] },
     source: { type: "string", minLength: 1, maxLength: MAX_SOURCE },
