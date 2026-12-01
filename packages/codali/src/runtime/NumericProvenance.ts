@@ -181,7 +181,9 @@ export const receiptConflicts = (values: AnswerValue[], results: ExecutedResult[
     const runs = ordered.filter(entry => entry.keyed.has(key)).map(entry => ({ seq: entry.result.seq, tool: entry.result.tool, value: entry.keyed.get(key)! }));
     if (!runs.length) continue;
     const latest = runs.at(-1)!;
-    const latestDisagrees = !matches(item.token, item.value, latest.value);
+    // A run that names the quantity backs it with its sign: a printed v = -1.86
+    // is not support for a delivered 1.86 of the same name.
+    const latestDisagrees = !matches(item.token, item.value, latest.value) || oppositeSigns(item.value, latest.value);
     const runsDisagree = runs.some(run => !matches(item.token, latest.value, run.value));
     if (latestDisagrees && backingOf(item, results.filter(result => result.seq > latest.seq)) === undefined || runsDisagree) {
       conflicts.push({ key: item.key, drafted: item.token, runs: runs.slice(-4), latestDisagrees });
@@ -189,6 +191,8 @@ export const receiptConflicts = (values: AnswerValue[], results: ExecutedResult[
   }
   return conflicts;
 };
+
+const oppositeSigns = (a: number, b: number): boolean => a * b < 0;
 
 export interface ProvenanceReport { json: boolean; values: AnswerValue[]; unbacked: AnswerValue[]; conflicts: ReceiptConflict[]; }
 /** Delivery check: answer values with no executed result behind them, and named
@@ -205,6 +209,52 @@ export const backedByExecutedCode = (reply: string, prompt: string, results: Exe
   const { values } = answerValues(reply, prompt);
   if (!values.length || !code.length) return false;
   return values.every(item => backingOf(item, code, prompt, true) !== undefined);
+};
+
+/** Independent-method check (cycle 8). Provenance shows that a value was
+ * printed by something that ran; it cannot show that the program models the
+ * request (a payout table mapped to the wrong rows, 180 degrees added twice, a
+ * system solved for the wrong source). The runtime therefore asks for a second
+ * program by a different method and compares what it prints, by field name and
+ * sign, with the answer. */
+export interface CrossCheckField { field: string; drafted: string; checked: number; stderr?: number; seq: number; }
+export interface CrossCheckReport { fields: string[]; agreed: string[]; disagreed: CrossCheckField[]; missing: string[]; }
+/** The answer's computed values that can be checked by name: a field or label
+ * that occurs once, whose value is not a restated input (or a trivial 0 or 1). */
+export const crossCheckFields = (reply: string, prompt: string): AnswerValue[] => {
+  const { values } = answerValues(reply, prompt);
+  const counts = new Map<string, number>();
+  for (const item of values) if (item.key) counts.set(normalizedKey(item.key), (counts.get(normalizedKey(item.key)) ?? 0) + 1);
+  return values.filter(item => item.key && normalizedKey(item.key) && counts.get(normalizedKey(item.key)) === 1 && !backingOf(item, [], prompt));
+};
+const STDERR_SUFFIXES = ["stderr", "se", "sem", "standarderror", "stderror"];
+/** Whether a check value agrees with a drafted one: at the drafted precision, or
+ * within a small relative difference between two numerical methods, or within
+ * four standard errors when the check is a simulation that printed one. Unit
+ * factors (percent, milli, minutes) are allowed because the field is named; a
+ * sign change is not. */
+const crossAgrees = (item: AnswerValue, checked: number, stderr?: number): boolean => DERIVATIONS.some(factor => {
+  const candidate = checked * factor;
+  if (oppositeSigns(candidate, item.value)) return false;
+  const allowed = Math.max(tolerance(item.token, item.value), 1e-4 * Math.max(Math.abs(candidate), Math.abs(item.value)),
+    stderr !== undefined && Number.isFinite(stderr) ? 4 * Math.abs(stderr * factor) : 0);
+  return Math.abs(candidate - item.value) <= allowed;
+});
+/** Compare an answer with the named values the check runs printed (latest per name). */
+export const compareCrossCheck = (reply: string, prompt: string, checks: ExecutedResult[]): CrossCheckReport => {
+  const fields = crossCheckFields(reply, prompt);
+  const printed = new Map<string, { value: number; seq: number }>();
+  for (const result of [...checks].sort((a, b) => a.seq - b.seq)) for (const [key, value] of keyedValues(result.text)) printed.set(key, { value, seq: result.seq });
+  const report: CrossCheckReport = { fields: fields.map(item => item.key!), agreed: [], disagreed: [], missing: [] };
+  for (const item of fields) {
+    const key = normalizedKey(item.key!);
+    const found = printed.get(key);
+    if (!found) { report.missing.push(item.key!); continue; }
+    const stderr = STDERR_SUFFIXES.map(suffix => printed.get(`${key}${suffix}`)?.value).find(value => value !== undefined);
+    if (crossAgrees(item, found.value, stderr)) report.agreed.push(item.key!);
+    else report.disagreed.push({ field: item.key!, drafted: item.token, checked: found.value, stderr, seq: found.seq });
+  }
+  return report;
 };
 
 export interface ReviewDispute { field: string; drafted: string; revised: string | null; backing?: Backing; }
