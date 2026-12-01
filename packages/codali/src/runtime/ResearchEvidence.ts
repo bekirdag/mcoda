@@ -203,16 +203,24 @@ export function evidenceOutsideTranscript(packets: ResearchPacket[], transcript:
 }
 
 const QUERY_STOPWORDS = new Set(["the", "a", "an", "of", "and", "or", "in", "on", "for", "to", "with", "by", "at", "from", "is", "are", "was", "site", "www", "com", "org", "http", "https"]);
-const queryTerms = (query: string): Set<string> => new Set((query.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? []).filter(term => !QUERY_STOPWORDS.has(term)));
+/** Words a reworded search adds without asking anything new. */
+const SEARCH_FILLER = new Set(["announced", "announcement", "announces", "press", "release", "releases", "news", "official", "officially", "latest",
+  "update", "updates", "page", "website", "web", "pdf", "statement", "online", "info", "information", "details"]);
+const queryTerms = (query: string): Set<string> => new Set((query.replace(/\b(?:site|inurl|intitle|intext|filetype):\S+/giu, " ").toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? [])
+  .filter(term => !QUERY_STOPWORDS.has(term) && !SEARCH_FILLER.has(term))
+  .map(term => term.length > 3 && term.endsWith("s") && !term.endsWith("ss") ? term.slice(0, -1) : term));
 
-/** Whether two web searches ask for the same thing in other words: nearly all
- * the terms of the shorter one are in the other. "<product> Health Canada
- * approval" and "<product> Canada approval press release" are one search; the
- * same question about another product or another body is not. */
+/** Whether two web searches ask for the same thing in other words: the same
+ * content words (at least three) once filler ("announced", "press release"),
+ * quotes, site: operators and plurals are set aside. "<body> dredging permit
+ * approval" and "\"dredging permit\" approval <body> site:<body>" are one
+ * search; a query that differs in any content word ("... signatories" and
+ * "... timeline" under one topic, another body, another year) is another
+ * question and is run. */
 export function sameSearch(a: string, b: string): boolean {
   const left = queryTerms(a), right = queryTerms(b);
-  const shared = [...left].filter(term => right.has(term)).length;
-  return shared >= 3 && shared / Math.min(left.size, right.size) >= 0.8;
+  if (left.size < 3 || left.size !== right.size) return false;
+  return [...left].every(term => right.has(term));
 }
 
 const OPEN_POINT = /\b(?:unverified|not (?:been )?(?:independently )?verified|unconfirmed|(?:could not|couldn't|can ?not|cannot|was unable to|were unable to|unable to|failed to|did not manage to) (?:be )?(?:independently )?(?:verif(?:y|ied)|confirm(?:ed)?|find|found|locate[d]?|access(?:ed)?|retrieved?|determined?|establish(?:ed)?|open(?:ed)?)|no (?:primary|official|direct|reliable|authoritative) (?:source|page|document|record|figure|confirmation)s? (?:was|were|has been|have been|could be) (?:found|located|retrieved|identified)|(?:was|were) not found (?:during|in) (?:this|the|my) (?:research|search|investigation|review)|remains? (?:unclear|unconfirmed|to be (?:confirmed|verified|determined))|to be (?:confirmed|determined|verified)|tbd|not (?:yet )?(?:been )?(?:retrieved|opened)|not yet (?:been )?(?:found|located|established|confirmed|identified|read|checked)|not (?:been )?established (?:from|in|by|on) (?:\S+ ){0,4}?(?:sources?|pages?|documents?|records?|evidence|search(?:es)?|research)|i (?:have|had|haven['’]t|hadn['’]t)(?: not)? (?:yet )?(?:found|retrieved|opened|located|confirmed|verified|established|read|been able)|no (?:\S+ ){0,3}?(?:sources?|pages?|documents?|records?) (?:(?:was|were|has been|have been) )?(?:retrieved|opened|read)(?: yet)?|(?:pending|awaiting) (?:verification|confirmation|retrieval)|(?:still|yet) to be (?:found|retrieved|opened|located|established|checked))\b/iu;

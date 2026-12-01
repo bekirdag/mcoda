@@ -136,6 +136,18 @@ test("a reworded web search is recognised as the same search, a different subjec
   assert.equal(sameSearch("tide tables", "tide tables"), false);
 });
 
+test("searches for different sub-questions of one topic are different searches", async () => {
+  const { sameSearch } = await import("../ResearchEvidence.js");
+  // Fresh variant: one long topic prefix, a different last word each time.
+  const topic = "Norrland rail freight corridor EU CEF funding";
+  assert.equal(sameSearch(`${topic} recipients`, `${topic} timeline`), false);
+  assert.equal(sameSearch(`${topic} amount`, `${topic} amount 2027`), false);
+  assert.equal(sameSearch(`${topic}`, `${topic} environmental appeal`), false);
+  // Rewordings stay one search: filler words, quotes, site: and plurals.
+  assert.equal(sameSearch(`${topic} recipients`, `"${topic}" recipient announced official press release`), true);
+  assert.equal(sameSearch(`${topic} recipients`, `${topic} recipients site:cinea.example.eu`), true);
+});
+
 test("only passages that are no longer in the conversation are repeated to the model", async () => {
   const { evidenceOutsideTranscript } = await import("../ResearchEvidence.js");
   const kept: ResearchPacket = { source: "https://harbour.example/notices/31", tool: "browser_open", passage: "Notice 31.\nThe dredging permit for the north channel was approved by the board on 9 April 2026 and takes effect on 1 May 2026, subject to the \"seasonal window\" set out in schedule B." };
