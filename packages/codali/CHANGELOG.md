@@ -2,6 +2,30 @@
 
 ## Unreleased
 
+## 0.1.135-codali.48
+
+- Research: the items a request asks for are tracked against the answer and
+  the pages actually read, so an item the draft leaves out is reported as open
+  whatever wording the draft uses. A web search that timed out is not reworded
+  again and again; the session moves on to the responsible body's own site.
+  Evidence found after the draft is still used in the final answer.
+- Design answers: key figures are checked against an independent blind solve
+  of the task, not only against the draft's own formulas. When the two
+  disagree, the answer is asked to resolve the difference rather than keep
+  one silently. Units are applied once, even when an expression converts by
+  hand. Correct audit fixes are kept through brittle replies and a noisy
+  re-check, and leftover thinking-aloud corrections are cleaned from the
+  final text.
+- Numeric answers: a computed answer is checked by an independent executed
+  method, which catches a wrong model that every earlier guard accepted.
+- Code answers: the last executed code is held for every kind of turn and
+  delivered if time runs out; the final request is bounded; a final answer
+  checked with `run_code` is run again before delivery. Tool descriptions say
+  that `run_code` keeps no files and name the arguments `numerical_calculate`
+  expects.
+- Usage: reservations for calls whose outcome is unknown are reported apart
+  from tokens used.
+
 ## 0.1.135-codali.47
 
 - Same changes as 0.1.135-codali.43 below, plus test fixes for macOS, loaded CI
