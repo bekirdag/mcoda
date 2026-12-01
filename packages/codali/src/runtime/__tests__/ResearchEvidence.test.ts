@@ -253,3 +253,51 @@ test("each requested item is answered, unsupported, admitted or absent, judged a
   // Settled items leave nothing to note.
   assert.equal(coverageNote(ledger.filter(entry => entry.state === "answered")), undefined);
 });
+
+test("instructions about the answer are not items, and an answer in another language is not read as leaving items out", async () => {
+  const { requestedItems, researchLedger, coverageNote, ledgerGuidance } = await import("../ResearchEvidence.js");
+  // Fresh variant: an observatory refurbishment, answered in German as asked.
+  const request = `Research the Lindqvist observatory refurbishment:
+- the date the county council approved the refurbishment
+- the architecture firm chosen for it
+- the planned reopening date
+- Answer in German, under 300 words.`;
+  const items = requestedItems(request);
+  assert.deepEqual(items.map(item => item.text), ["the date the county council approved the refurbishment", "the architecture firm chosen for it", "the planned reopening date"]);
+  for (const form of ["- Write it in French.", "- Reply in a formal tone, at most 200 words.", "- Answer in Spanish, as a table."]) {
+    assert.equal(requestedItems(`Look into the dam:\n- its height\n- its owner\n${form}`).length, 2, form);
+  }
+  const packets = [{ source: "https://county.example/observatory/decision-88", tool: "browser_open",
+    passage: "Decision 88: the county council approved the observatory refurbishment on 14 May 2026. The commission went to Halvorsen & Brekke Architects. Reopening is planned for 1 September 2027." }];
+  const answer = `## Sternwarte Lindqvist
+- Genehmigung: Der Kreisrat hat die Sanierung am 14. Mai 2026 beschlossen (https://county.example/observatory/decision-88).
+- Architekturbüro: Halvorsen & Brekke Architects.
+- Wiedereröffnung: geplant zum 1. September 2027.`;
+  const attempts = [{ query: "Lindqvist observatory refurbishment council approval" }, { url: "https://county.example/observatory/decision-88" }];
+  const ledger = researchLedger(items, { answer, packets, attempts, request });
+  assert.equal(ledger.filter(entry => entry.state === "absent").length, 0);
+  assert.equal(coverageNote(ledger, { answer, request, attempts: attempts.length }), undefined);
+  assert.equal(ledgerGuidance(ledger), undefined);
+});
+
+test("the coverage note never says an item was not researched when the session searched, and keeps a stated length limit", async () => {
+  const { requestedItems, researchLedger, coverageNote } = await import("../ResearchEvidence.js");
+  // Fresh variant: a footbridge, one item left out of an English answer.
+  const request = "For the Varrow footbridge, give the opening date, the main contractor, the span length and whether the toll was abolished.";
+  const items = requestedItems(request);
+  assert.equal(items.length, 4);
+  const packets = [{ source: "https://varrow.example/bridge", tool: "browser_open", passage: "The Varrow footbridge opened on 2 June 2025. Main contractor: Pellam Civil. Span 182 m." }];
+  const answer = "The Varrow footbridge opened on 2 June 2025 (https://varrow.example/bridge). The main contractor was Pellam Civil. Its span length is 182 m.";
+  const attempts = [{ query: "Varrow footbridge opening" }];
+  const ledger = researchLedger(items, { answer, packets, attempts, request });
+  assert.equal(ledger[3].state, "absent");
+  assert.deepEqual(ledger[3].attempts, []);
+  const note = coverageNote(ledger, { answer, request, attempts: attempts.length })!;
+  assert.match(note, /whether the toll was abolished: not answered/);
+  assert.doesNotMatch(note, /not researched/);
+  // Nothing at all was searched: then it may say so.
+  assert.match(coverageNote(ledger, { answer, request, attempts: 0 })!, /not researched in the time available/);
+  // A note that would take the answer past the request's word limit is left out.
+  assert.equal(coverageNote(ledger, { answer, request: `${request} Keep it under 40 words.`, attempts: 1 }), undefined);
+  assert.ok(coverageNote(ledger, { answer, request: `${request} Keep it under 120 words.`, attempts: 1 }));
+});

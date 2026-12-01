@@ -297,7 +297,12 @@ const STOP_WORDS = new Set(("a an the and or of to in on at by for from with wit
 /** Words that only shape the answer (format, length, citing), never a requested fact. */
 const FORMAT_WORDS = new Set(("cite citation citations cited source sources link links url urls table tables format formatted word words length concise brief short "
   + "markdown bullet bullets heading headings english reference references primary official keep under over maximum minimum response sentence sentences "
-  + "paragraph paragraphs reply output style tone clear plain language").split(" "));
+  + "paragraph paragraphs reply output style tone clear plain language "
+  // The answer's language, tone and length are instructions too ("Answer in German, under 300 words").
+  + "write written respond responding characters exceed exceeding fewer limit spelling translate translated translation "
+  + "formal informal friendly neutral professional casual polite simple technical audience layperson "
+  + "german french spanish italian portuguese dutch turkish polish russian ukrainian japanese chinese mandarin korean arabic hindi "
+  + "swedish danish norwegian finnish greek czech hungarian romanian hebrew indonesian vietnamese thai deutsch").split(" "));
 const MONTHS = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"];
 const TIMED = /\b(?:when|dates?|dated|days?|deadline|schedul\w*|next|latest|most recent|current(?:ly)?|still|status|whether|in force|effective|took effect|take effect|adopt\w*|approv\w*|merged?|ratif\w*|entered into|enter into|publish\w*|since|expir\w*|revoked?|withdrawn|signed|meeting|session)\b/iu;
 const URLS = /https?:\/\/[^\s<>()[\]"'`\\]+/gu;
@@ -466,6 +471,37 @@ const gapLine = (line: string): boolean => {
 };
 const escapeRegExp = (text: string): string => text.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&");
 
+/** Common English function words: their share of a text tells an English
+ * text from one in another language without a language model. */
+const ENGLISH_FUNCTION = new Set(("the of and to in is that for it with as was on are by this be from or at which an have not has were but its their "
+  + "will would been they than these those also into after before about there what when where who how").split(" "));
+const englishShare = (text: string): number => {
+  const words = text.replace(URLS, " ").toLowerCase().match(/\p{L}+/gu) ?? [];
+  return words.length ? words.filter(word => ENGLISH_FUNCTION.has(word)).length / words.length : 0;
+};
+/** Whether an answer's wording is too far from the request's for line-by-line
+ * item matching: a different language (the request reads as English, the
+ * answer does not), or a substantial answer that shares under a sixth of the
+ * items' words. */
+const wordingDiverges = (answer: string, request: string, items: RequestedItem[], blocks: AnswerBlock[]): boolean => {
+  const requestShare = englishShare(request), answerShare = englishShare(answer);
+  if (requestShare >= 0.12 && answerShare < requestShare * 0.4) return true;
+  const union = new Set(items.flatMap(item => item.terms)), said = new Set(blocks.flatMap(block => [...block.terms]));
+  const words = answer.replace(URLS, " ").split(/\s+/u).filter(Boolean).length;
+  return words >= 40 && union.size > 0 && [...union].filter(term => said.has(term)).length / union.size < 0.15;
+};
+
+/** The word limit a request sets for its answer ("under 300 words", "no more
+ * than 150 words", "a 200-word summary"), if any. */
+export function answerWordLimit(request: string): number | undefined {
+  const limits = [
+    ...request.matchAll(/\b(?:under|below|within|at most|no more than|not more than|maximum(?: of)?|max\.?|up to|fewer than|less than|not exceeding|not to exceed)\s+(\d{1,5})\s+words?\b/giu),
+    ...request.matchAll(/\b(\d{1,5})\s+words?\s+(?:or (?:fewer|less)|max(?:imum)?|at most)\b/giu),
+    ...request.matchAll(/\b(\d{1,5})[- ]word\s+(?:limit|maximum|cap|answer|reply|response|summary|overview|note|brief)\b/giu),
+  ].map(match => Number(match[1])).filter(value => value > 0);
+  return limits.length ? Math.min(...limits) : undefined;
+}
+
 /** Each requested item's state. Without an answer: whether anything was
  * searched or opened for it. With one: whether the answer addresses it, and
  * whether what it says rests on a page read in this session (a page it cites,
@@ -486,10 +522,17 @@ export function researchLedger(items: RequestedItem[], options: { answer?: strin
   const requestText = squash(options.request ?? items.map(item => item.text).join(" "));
   const requestTokens = new Set([...requestText.match(/\p{L}*\d[\p{L}\p{N}]*(?:[.,:/-]\p{N}+)*/gu) ?? [], ...requestText.match(/[\p{L}\p{N}]+/gu) ?? []]);
   const blocks = options.answer === undefined ? [] : answerBlocks(options.answer);
+  // An answer written in another language than the request (as asked, or not),
+  // or one that shares almost none of the request's words, cannot be matched
+  // to the items line by line: silence in the request's words is not evidence
+  // that an item is missing, so it is not called absent from wording alone.
+  const unreadable = options.answer !== undefined && wordingDiverges(options.answer, options.request ?? items.map(item => item.text).join("\n"), items, blocks);
+  const researchedAny = attempts.length > 0 || pages.length > 0;
   return items.map((item): ItemEntry => {
     const tried = [...new Set(attempts.filter(attempt => coverageScore(item, attempt.terms, weights) >= 0.5).map(attempt => attempt.label))].slice(0, 4);
     if (options.answer === undefined) return { item, state: tried.length ? "researched" : "unresearched", attempts: tried };
     const matched = blocks.filter(block => coverageScore(item, block.terms, weights) >= 0.5);
+    if (!matched.length && unreadable) return { item, state: tried.length || researchedAny ? "researched" : "unresearched", attempts: tried };
     if (!matched.length) return { item, state: "absent", attempts: tried };
     if (matched.some(block => gapLine(block.line))) return { item, state: "admitted", attempts: tried };
     const citesRead = matched.some(block => (block.line.match(URLS) ?? []).some(url => readKeys.has(sourceKey(url.replace(/[.,;:!?*]+$/u, "")))));
@@ -539,11 +582,19 @@ export function ledgerGuidance(entries: ItemEntry[], unread: string[] = [], maxC
 /** For the reader: the requested items the delivered answer does not cover,
  * and requested statuses or dates it states without a page read in this
  * session. A short honest line per item beats silence on it. */
-export function coverageNote(entries: ItemEntry[]): string | undefined {
+export function coverageNote(entries: ItemEntry[], options: { answer?: string; request?: string; attempts?: number } = {}): string | undefined {
   const absent = entries.filter(entry => entry.state === "absent");
   const unconfirmed = entries.filter(entry => entry.state === "unsupported" && entry.item.timed);
   if (!absent.length && !unconfirmed.length) return undefined;
-  return ["Requested points this answer does not settle:",
-    ...absent.map(entry => `- ${entry.item.text}: not answered; ${entry.attempts.length ? `the sources found for it (checked: ${entry.attempts.join("; ")}) did not settle it` : "it was not researched in the time available"}.`),
+  // "Not researched" only when the session made no search or page open at all:
+  // an item's own attempts are found by its words, which a search may not share.
+  const unmatched = options.attempts ? "the research in this session did not settle it" : "it was not researched in the time available";
+  const note = ["Requested points this answer does not settle:",
+    ...absent.map(entry => `- ${entry.item.text}: not answered; ${entry.attempts.length ? `the sources found for it (checked: ${entry.attempts.join("; ")}) did not settle it` : unmatched}.`),
     ...unconfirmed.map(entry => `- ${entry.item.text}: the status or date given above was not read on a source page in this investigation; treat it as unverified.`)].join("\n");
+  // The request's own length limit outranks the note: one that would take the answer past it is left out.
+  const limit = options.request === undefined ? undefined : answerWordLimit(options.request);
+  const words = (text: string) => text.split(/\s+/u).filter(Boolean).length;
+  if (limit !== undefined && words(options.answer ?? "") + words(note) > limit) return undefined;
+  return note;
 }

@@ -3070,7 +3070,7 @@ export class SessionController {
       // requested status or date it states without a page read in this
       // session, is named for the reader instead of being left out silently.
       if (requested.length && researchEvidence.length && decision.output?.format !== "json" && !/^\s*[{[]/.test(reply)) {
-        const ledger = ledgerFor(decision.reply), note = coverageNote(ledger);
+        const ledger = ledgerFor(decision.reply), note = coverageNote(ledger, { answer: reply, request: prompt, attempts: researchAttempts.length + readKeys.size });
         const count = (state: string) => ledger.filter(entry => entry.state === state).length;
         await this.emit("research_item_coverage", { items: ledger.length, answered: count("answered"), unsupported: count("unsupported"), admitted: count("admitted"), absent: count("absent"), noted: !!note }, false);
         if (note) reply = `${reply.trimEnd()}\n\n${note}`;
