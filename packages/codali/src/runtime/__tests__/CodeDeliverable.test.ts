@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { betterHeld, definesCode, firstDifference, heldCodeAnswer, moduleBlocks, programRerun, testRunNote, testRunSources } from "../CodeDeliverable.js";
+import { betterHeld, definesCode, firstDifference, heldCodeAnswer, moduleBlocks, programRerun, requestAsksForCode, testRunNote, testRunSources } from "../CodeDeliverable.js";
 
 // Fresh variants written for cycle 8 WP-E; none comes from a benchmark task.
 
@@ -94,4 +94,9 @@ test("a failing test run asks for the expectation to be checked against the requ
   assert.doesNotMatch(testRunNote({ passed: false, total: 8, passedTests: 7, failedTests: 1 }, progress)!, /Stop revising/);
   assert.match(testRunNote({ passed: true, total: 8, passedTests: 8, failedTests: 0 }, progress)!, /deliver this exact code now, unchanged/);
   assert.equal(testRunNote(undefined, progress), undefined);
+});
+
+test("a request whose deliverable is code is told from one that only uses programs as helpers", () => {
+  for (const request of ["Write merge_spans(spans) in Python.", "Implement a rate limiter class with a token bucket.", "Fix this function:\n```js\nconst f = x => x +\n```", "Create a script that renames photos by date.", "Port the parser to TypeScript."]) assert.equal(requestAsksForCode(request), true, request);
+  for (const request of ["Roughly how many litres of rain run off a 120 m² roof in a year?", "Explain how exponential backoff with jitter spaces out retries.", "Research the GPAI code of practice signatories.", "Provide the postal code of the town hall.", "Summarise the treaty in German."]) assert.equal(requestAsksForCode(request), false, request);
 });

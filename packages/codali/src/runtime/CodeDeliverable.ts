@@ -17,8 +17,25 @@ export interface HeldCode {
   passedTests?: number;
   total?: number;
 }
-/** A run_code program that ran to completion, with what it printed. */
-export interface ExecutedProgram { language: "python" | "javascript"; source: string; stdout: string; }
+/** A run_code program that ran to completion, with what it printed and the time it was given. */
+export interface ExecutedProgram { language: "python" | "javascript"; source: string; stdout: string; timeoutSeconds?: number }
+
+/** Whether the request's deliverable is code: it asks to write, implement,
+ * fix or complete a function, class, module, program or script, or to write
+ * something in a programming language. A helper program the model runs to
+ * compute or illustrate a non-code answer is not the deliverable, so it is
+ * neither held for delivery nor checked for drift. */
+export function requestAsksForCode(request: string): boolean {
+  const text = request.replace(/\s+/g, " ");
+  const verb = "(?:write|implement|create|build|code|develop|provide|produce|fix|debug|repair|refactor|complete|finish|port|translate|rewrite|optimi[sz]e|modify|extend|define)";
+  // "code" but not a postal code or a code of practice.
+  const noun = "(?:functions?|methods?|class(?:es)?|modules?|programs?|scripts?|(?<!(?:zip|postal|area|country|tax|dress|building|penal|civil|criminal|ethics|legal|tariff|airport|promo|discount|access) )code(?! of\\b)|implementation|library|snippet|algorithm|routines?|parser|endpoint|component|unit tests?|test suite|CLI|SQL query)";
+  if (new RegExp(`\\b${verb}\\b[^.?!]{0,80}?\\b${noun}\\b`, "i").test(text)) return true;
+  // "Write merge_spans(spans) in Python", "Implement `parse()`".
+  if (new RegExp(`\\b${verb}\\s+(?:an?\\s+|the\\s+)?\`?[A-Za-z_$][\\w$.]*\\s*\\(`, "i").test(text)) return true;
+  if (new RegExp(`\\b${verb}\\b[^.?!]{0,120}?\\bin (?:(?:python|javascript|typescript|node(?:\\.js)?|rust|go|java|ruby|php|kotlin|swift|bash|sql)\\b|c\\+\\+|c#)`, "i").test(text)) return true;
+  return /```/.test(request) && new RegExp(`\\b(?:fix|debug|repair|refactor|complete|finish|port|translate|rewrite|optimi[sz]e)\\b`, "i").test(text);
+}
 
 export const languageOfPath = (path: string): CodeLanguage | undefined =>
   path.endsWith(".py") ? "python" : /\.[cm]?ts$/.test(path) ? "typescript" : /\.[cm]?js$/.test(path) ? "javascript" : undefined;
@@ -139,7 +156,7 @@ export function testRunNote(data: TestRunCounts | undefined, progress: { best: n
  * verify_tests. Undefined unless the mapping is unambiguous: one module block
  * in a program language, not already executed as written, and a program that
  * defines and then uses one of its functions. */
-export function programRerun(text: string, programs: ExecutedProgram[]): { language: "python" | "javascript"; source: string; code: string; expected: string; replaced: string[] } | undefined {
+export function programRerun(text: string, programs: ExecutedProgram[]): { language: "python" | "javascript"; source: string; code: string; expected: string; replaced: string[]; original: ExecutedProgram } | undefined {
   const blocks = moduleBlocks(text).filter(block => block.language !== "typescript");
   if (blocks.length !== 1 || blocks[0].code.length > 40_000) return;
   const block = blocks[0] as { language: "python" | "javascript"; code: string };
@@ -169,7 +186,7 @@ export function programRerun(text: string, programs: ExecutedProgram[]): { langu
     }
     // Lines before the first top-level statement (a leading comment, a shebang).
     const lead = harness.chunks.length ? harness.lines.slice(0, harness.chunks[0].start).join("\n") : "";
-    return { language: program.language, source: `${lead ? `${lead}\n` : ""}${out.join("\n")}\n`, code: block.code, expected: program.stdout, replaced };
+    return { language: program.language, source: `${lead ? `${lead}\n` : ""}${out.join("\n")}\n`, code: block.code, expected: program.stdout, replaced, original: program };
   }
 }
 

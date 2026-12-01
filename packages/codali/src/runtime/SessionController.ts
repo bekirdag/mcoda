@@ -8,7 +8,7 @@ import { pathToFileURL } from "node:url";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { answerTestBundle, finalCodeRerun, unmatchedExecutedCode, type ExecutedAnswerCode, type TestRun } from "./AnswerVerification.js";
-import { betterHeld, definesCode, firstDifference, heldCodeAnswer, languageOfPath, moduleBlocks, programRerun, testRunNote, testRunSources, type ExecutedProgram, type HeldCode, type TestRunCounts } from "./CodeDeliverable.js";
+import { betterHeld, definesCode, firstDifference, heldCodeAnswer, languageOfPath, moduleBlocks, programRerun, requestAsksForCode, testRunNote, testRunSources, type ExecutedProgram, type HeldCode, type TestRunCounts } from "./CodeDeliverable.js";
 import { evidenceOutsideTranscript, evidenceReport, openResearchPoints, postDraftFindings, researchPacket, sameSearch, selectResearchEvidence, type ResearchPacket } from "./ResearchEvidence.js";
 import { coverageNote, ledgerGuidance, openItems, readPageKeys, requestedItems, researchLedger, unreadCitations, type ResearchAttempt } from "./ResearchEvidence.js";
 import { retainRootCoverage } from "./PlanCoverage.js";
@@ -58,7 +58,7 @@ import { applyAnswerEdits, EDIT_FORMAT_RULE, endsInsideMarkup, parseAnswerEditLi
 import { createDeterministicTools } from "../tools/deterministic/DeterministicTools.js";
 import { createDocumentTools } from "../tools/documents/DocumentTools.js";
 import { completeTestFiles, createVitestTool } from "../tools/verification/VitestTool.js";
-import { createCodeRunTool } from "../tools/verification/CodeRunTool.js";
+import { createCodeRunTool, RUN_SETTLE_GRACE_MS } from "../tools/verification/CodeRunTool.js";
 import { backedByExecutedCode, decideReview, numericProvenance, requestNeedsComputation, answerValues, backingOf, compareCrossCheck, crossCheckFields, keyedValues, normalizedKey, type CrossCheckReport, type ExecutedResult, type ProvenanceReport } from "./NumericProvenance.js";
 import { createAdesTool } from "../tools/entities/AdesTool.js";
 import { createTnlTool } from "../tools/research/TnlTool.js";
@@ -2670,7 +2670,11 @@ export class SessionController {
     const executedPrograms: ExecutedProgram[] = [];
     let heldCode: HeldCode | undefined;
     const testProgress = { best: -1, stalled: 0 };
-    const executedCode =(): ExecutedAnswerCode[] => [...executedAnswerCode, ...executedPrograms.map(program => ({ language: program.language, content: program.source }))];
+    // Only a request whose deliverable is code holds run_code programs for
+    // delivery or checks the final against them: in any other turn they are
+    // helpers (a calculation, an illustration), not the answer.
+    const codeDeliverable = requestAsksForCode(prompt);
+    const executedCode =(): ExecutedAnswerCode[] => [...executedAnswerCode, ...(codeDeliverable ? executedPrograms.map(program => ({ language: program.language, content: program.source })) : [])];
     const holdExecuted = (name: string, args: unknown, result: ToolExecutionResult) => {
       if (!result.ok) return;
       if (name === "verify_tests" && Array.isArray((args as { files?: unknown }).files)) {
@@ -2682,11 +2686,12 @@ export class SessionController {
         if (betterHeld(next, heldCode)) heldCode = next;
       }
       if (name === "run_code") {
-        const { language, source } = args as { language?: unknown; source?: unknown };
+        const { language, source, timeoutSeconds } = args as { language?: unknown; source?: unknown; timeoutSeconds?: unknown };
         const data = result.data as { exitCode?: unknown; timedOut?: unknown; stdout?: unknown } | undefined;
         if ((language !== "python" && language !== "javascript") || typeof source !== "string" || data?.exitCode !== 0 || data.timedOut === true) return;
-        executedPrograms.push({ language, source, stdout: typeof data.stdout === "string" ? data.stdout : "" });
+        executedPrograms.push({ language, source, stdout: typeof data.stdout === "string" ? data.stdout : "", ...(typeof timeoutSeconds === "number" ? { timeoutSeconds } : {}) });
         if (executedPrograms.length > 12) executedPrograms.shift();
+        if (!codeDeliverable) return;
         const next: HeldCode = { origin: "run_code", files: [{ language, content: source }] };
         if (definesCode(source, language) && betterHeld(next, heldCode)) heldCode = next;
       }
@@ -2694,7 +2699,9 @@ export class SessionController {
     /** A turn whose final answer cannot be had delivers the last executed
      * version of its code rather than nothing. */
     const deliverHeldCode = async (cause: string, finalizing: boolean, reason: string): Promise<InteractionDecision | undefined> => {
-      if (!heldCode) return undefined;
+      // A helper program is never delivered in place of a non-code answer; the
+      // failure surfaces as before. Code that went through verify_tests is the deliverable.
+      if (!heldCode || heldCode.origin === "run_code" && !codeDeliverable) return undefined;
       const reply = heldCodeAnswer(heldCode, reason);
       await this.emit("held_deliverable_delivered", { reason: cause, finalizing, origin: heldCode.origin, passedTests: heldCode.passedTests, total: heldCode.total,
         files: heldCode.files.map(file => file.path ?? file.language), answerSha256: createHash("sha256").update(reply).digest("hex") }, false);
@@ -2752,19 +2759,39 @@ export class SessionController {
      * that ran to completion with the final definitions in place of the ones it
      * checked, and compare what it prints (CodeDeliverable.programRerun). */
     const finalProgramCheck = async (decision: InteractionDecision, finalizing: boolean): Promise<{ guidance?: string; decision: InteractionDecision }> => {
-      if (!permitted("run_code")) return { decision };
+      if (!permitted("run_code") || !codeDeliverable) return { decision };
       const rerun = programRerun(decision.reply, executedPrograms);
       if (!rerun) return { decision };
       finalRerunDone = true;
-      const result = await execute("run_code", { language: rerun.language, source: rerun.source }).catch(() => undefined);
+      // The rerun gets the time the checked run was given, and runs only when
+      // that time, the sandbox's settle grace and the delivery margin still fit
+      // before the deadline: a rerun past it would lose the final answer.
+      const timeoutSeconds = rerun.original.timeoutSeconds ?? 30;
+      const fits = () => this.optionalPassWindowMs() + OPTIONAL_PASS_DELIVERY_MARGIN_MS >= timeoutSeconds * 1000 + RUN_SETTLE_GRACE_MS + FINAL_DELIVERY_MARGIN_MS;
+      if (!fits()) {
+        await this.emit("final_code_rerun_skipped", { tool: "run_code", reason: "deadline", timeoutSeconds, remainingMs: Math.max(0, Math.round(this.optionalPassWindowMs() + OPTIONAL_PASS_DELIVERY_MARGIN_MS)) }, false);
+        return { decision };
+      }
+      const result = await execute("run_code", { language: rerun.language, source: rerun.source, timeoutSeconds }).catch(() => undefined);
       const data = result?.data as { exitCode?: number | null; timedOut?: boolean; stdout?: string; stderr?: string } | undefined;
       // A rerun that does not even parse was assembled wrongly; it says nothing about the code.
       const built = !/\b(?:SyntaxError|IndentationError)\b/.test(String(data?.stderr ?? ""));
       const actual = String(data?.stdout ?? "");
       const passed = Boolean(result?.ok) && data?.exitCode === 0 && data.timedOut !== true && !firstDifference(rerun.expected, actual);
-      await this.emit("final_code_rerun", { tool: "run_code", executed: Boolean(result?.ok), built, passed, replaced: rerun.replaced }, false);
-      if (passed) { executedPrograms.push({ language: rerun.language, source: rerun.code, stdout: actual }); return { decision }; }
-      if (!result?.ok || !built) return { decision };
+      // Changed output is a changed result only if the checked program itself
+      // reproduces what it printed: unseeded randomness, hash-seed ordering or
+      // timing make two runs of one program differ, and say nothing of the code.
+      let reproducible: boolean | undefined;
+      if (!passed && result?.ok && built && data?.exitCode === 0 && data.timedOut !== true) {
+        if (fits()) {
+          const again = await execute("run_code", { language: rerun.original.language, source: rerun.original.source, timeoutSeconds }).catch(() => undefined);
+          const repeat = again?.data as { exitCode?: number | null; timedOut?: boolean; stdout?: string } | undefined;
+          reproducible = Boolean(again?.ok) && repeat?.exitCode === 0 && repeat.timedOut !== true && !firstDifference(rerun.expected, String(repeat.stdout ?? ""));
+        } else reproducible = false;
+      }
+      await this.emit("final_code_rerun", { tool: "run_code", executed: Boolean(result?.ok), built, passed, replaced: rerun.replaced, timeoutSeconds, ...(reproducible === undefined ? {} : { reproducible }) }, false);
+      if (passed) { executedPrograms.push({ language: rerun.language, source: rerun.code, stdout: actual, timeoutSeconds }); return { decision }; }
+      if (!result?.ok || !built || reproducible === false) return { decision };
       const difference = firstDifference(rerun.expected, data?.exitCode === 0 ? actual : `${actual}\n${data?.stderr ?? ""}`);
       const outcome = data?.timedOut ? "it did not finish" : data?.exitCode !== 0 ? `it exited with code ${data?.exitCode}` : "its output changed";
       if (!finalizing && this.optionalPassWindowMs() >= Math.max(this.longestModelMs * 1.5, 60_000)) {

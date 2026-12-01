@@ -151,3 +151,89 @@ test("a code answer is not sent through the equation review because of a trivial
   assert.ok(!systems.some(system => /Independently solve the original quantitative request/.test(system)), "no equation review");
   assert.equal(events.find(event => event.type === "calculation_answer_audit_skipped")?.data.reason, "code_answer");
 });
+
+// Review fixes (cycle 8): fresh variants.
+const runCode = (source: string, timeoutSeconds?: number) => ({ ...reply(""), toolCalls: [{ id: "check", name: "run_code", args: { language: "python", source, ...(timeoutSeconds ? { timeoutSeconds } : {}) } }] });
+const ranCode = (events: SessionEvent[]) => events.some(event => event.type === "tool_receipt" && (event.data.receipt as { tool: string; status: string }).tool === "run_code" && (event.data.receipt as { status: string }).status === "success");
+
+test("a check program whose own output is not reproducible does not make a retyped final look changed", async t => {
+  if (!executorStatus().available) { t.skip("OS isolation unavailable"); return; }
+  const config = structuredClone(base);
+  config.interaction = { strategy: "adaptive", toolExposure: "native", toolSelection: "progressive", maxModelCalls: 3, maxTotalTokens: 64000 };
+  const mean = "def sample_mean(xs):\n    return sum(xs) / len(xs)\n";
+  // Unseeded: every run prints other numbers, whatever the code.
+  const check = `import random\n\n${mean}\nxs = [random.random() for _ in range(6)]\nprint(round(sum(xs), 9), abs(sample_mean(xs) - sum(xs) / 6) < 1e-12)\n`;
+  let calls = 0;
+  const { controller, events } = await fixture(t, { name: "fixture", supportsToolCalls: true, generate: async () => {
+    if (++calls === 1) return discover("run python program sandbox run_code");
+    if (calls === 2) return runCode(check);
+    return reply(`\`\`\`python\ndef sample_mean(xs):\n    total = sum(xs)\n    return total / len(xs)\n\`\`\`\n`);
+  } }, config);
+  const answer = await controller.interact("Write sample_mean(xs) in Python returning the arithmetic mean of a non-empty list.");
+  if (!ranCode(events)) { t.skip("run_code is unavailable on this host"); return; }
+  assert.doesNotMatch(answer.content, /its output changed/);
+  const rerun = events.find(event => event.type === "final_code_rerun")!;
+  assert.equal(rerun.data.passed, false); assert.equal(rerun.data.reproducible, false);
+});
+
+test("the final rerun keeps the checked program's time limit and is skipped when it cannot finish before the deadline", async t => {
+  if (!executorStatus().available) { t.skip("OS isolation unavailable"); return; }
+  const retyped = nearest.replace("stack[-1] >= x", "stack[-1] > x");
+  const run = async (timeoutMs: number, timeoutSeconds: number) => {
+    const config = structuredClone(base);
+    config.interaction = { strategy: "adaptive", toolExposure: "native", toolSelection: "progressive", maxModelCalls: 3, maxTotalTokens: 64000, timeoutMs };
+    let calls = 0;
+    const { controller, events } = await fixture(t, { name: "fixture", supportsToolCalls: true, generate: async () => {
+      if (++calls === 1) return discover("run python program sandbox run_code");
+      if (calls === 2) return runCode(harness, timeoutSeconds);
+      return reply(`\`\`\`python\n${retyped}\`\`\`\n`);
+    } }, config);
+    const answer = await controller.interact("Write nearest_smaller_left(xs) in Python: for each element, the closest earlier element that is strictly smaller, or None.");
+    return { answer, events };
+  };
+  const roomy = await run(600_000, 45);
+  if (!ranCode(roomy.events)) { t.skip("run_code is unavailable on this host"); return; }
+  assert.equal(roomy.events.find(event => event.type === "final_code_rerun")!.data.timeoutSeconds, 45);
+  assert.match(roomy.answer.content, /its output changed/);
+  // 90 s turn, 120 s program limit: a rerun could run past the deadline.
+  const tight = await run(90_000, 120);
+  assert.ok(!tight.events.some(event => event.type === "final_code_rerun"));
+  assert.equal(tight.events.find(event => event.type === "final_code_rerun_skipped")!.data.reason, "deadline");
+  assert.doesNotMatch(tight.answer.content, /its output changed/);
+});
+
+test("a non-code answer is not replaced by a helper program when the model service fails", async t => {
+  if (!executorStatus().available) { t.skip("OS isolation unavailable"); return; }
+  const config = structuredClone(base);
+  config.interaction = { strategy: "adaptive", toolExposure: "native", toolSelection: "progressive", maxModelCalls: 6, maxTotalTokens: 64000 };
+  let calls = 0;
+  const { controller, events } = await fixture(t, { name: "fixture", supportsToolCalls: true, generate: async () => {
+    if (++calls === 1) return discover("run python program sandbox run_code");
+    if (calls === 2) return runCode("def runoff(area, mm, loss):\n    return area * mm * (1 - loss)\n\nprint(runoff(120, 640, 0.15))\n");
+    throw new ModelServiceError("service_unavailable", 503);
+  } }, config);
+  const outcome = await controller.interact("Roughly how many litres of rain run off a 120 m² roof in a year with 640 mm of rainfall if 15% is lost?").then(answer => answer.content, (error: Error) => `error: ${error.message}`);
+  if (!ranCode(events)) { t.skip("run_code is unavailable on this host"); return; }
+  assert.doesNotMatch(outcome, /last program executed|def runoff/);
+  assert.ok(!events.some(event => event.type === "held_deliverable_delivered"));
+});
+
+test("an illustrative function in a non-code answer is not checked for drift against helper programs", async t => {
+  if (!executorStatus().available) { t.skip("OS isolation unavailable"); return; }
+  const config = structuredClone(base);
+  config.interaction = { strategy: "adaptive", toolExposure: "native", toolSelection: "progressive", maxModelCalls: 6, maxTotalTokens: 64000 };
+  const helper = "def delays(n, base=1.0):\n    return [base * 2 ** i for i in range(n)]\n\nprint(delays(5))\n";
+  const final = "Each retry waits twice as long as the one before, up to a cap, plus random jitter so clients do not retry in step. With a 1 s base the waits are 1, 2, 4, 8 and 16 s.\n\n```python\ndef delays(n, base=1.0, cap=30.0):\n    return [min(cap, base * 2 ** i) for i in range(n)]\n```\n";
+  let calls = 0; const prompts: string[] = [];
+  const { controller, events } = await fixture(t, { name: "fixture", supportsToolCalls: true, generate: async request => {
+    prompts.push(JSON.stringify(request.messages.at(-1)));
+    if (++calls === 1) return discover("run python program sandbox run_code");
+    if (calls === 2) return runCode(helper);
+    return reply(final);
+  } }, config);
+  const answer = await controller.interact("Explain how exponential backoff with jitter spaces out retries, with a short illustration of the waits.");
+  if (!ranCode(events)) { t.skip("run_code is unavailable on this host"); return; }
+  assert.doesNotMatch(answer.content, /Runtime check/);
+  assert.ok(!prompts.some(prompt => /differs from code actually executed/.test(prompt)), "no drift reminder");
+  assert.ok(!events.some(event => ["untested_final_code", "final_code_rerun", "code_drift_reminder_skipped"].includes(event.type)));
+});
