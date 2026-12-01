@@ -2730,3 +2730,119 @@ test("a test-only verify call reuses the session's module, and re-typed final co
   assert.match(answer.content, /if x < lo/);
   assert.equal(calls, 4, "the passing re-typed code needed no further model round");
 });
+
+test("a web search that timed out is not run again in other words; the model is sent to the body's own site", async t => {
+  const config = structuredClone(base);
+  config.interaction = { strategy: "adaptive", maxModelCalls: 8, maxTotalTokens: 120000 };
+  t.mock.method(DocdexClient.prototype, "initialize", async () => ({ repoId: "fixture" }));
+  t.mock.method(DocdexClient.prototype, "waitForIndex", async () => ({ num_docs: 1 }));
+  const searched: string[] = [];
+  t.mock.method(DocdexClient.prototype, "webResearch", async (query: string) => {
+    searched.push(query);
+    if (/dredging/.test(query)) throw new Error("The operation was aborted due to timeout");
+    return { web_context: [{ url: "https://orrinharbour.example/ferries/winter", content: "The winter ferry timetable adds a fourth daily crossing from 3 November 2026." }] };
+  });
+  let calls = 0;
+  const { controller, events } = await fixture(t, { name: "fixture", supportsToolCalls: true, generate: async request => {
+    calls++;
+    if (calls === 1) return { ...reply(""), toolCalls: [{ id: "web1", name: "codali", args: { name: "docdex_web_research", args: { query: "Orrin Harbour Authority dredging permit approval date" } } }] };
+    if (calls === 2) {
+      const receipt = request.messages.at(-1)!.content;
+      // The timeout is final for this sub-question and says where to go instead.
+      assert.match(receipt, /\\"retryable\\":false|"retryable":false/);
+      assert.match(receipt, /open the responsible organisation's own site with browser_open/);
+      return { ...reply(""), toolCalls: [
+        { id: "web2", name: "codali", args: { name: "docdex_web_research", args: { query: "Orrin Harbour Authority dredging permit approved date announcement" } } },
+        { id: "web3", name: "codali", args: { name: "docdex_web_research", args: { query: "Orrin Harbour winter ferry timetable 2026" } } }] };
+    }
+    if (calls === 3) {
+      const results = request.messages.slice(-2).map(message => message.content).join("\n");
+      assert.match(results, /Not run: the same search in other words/);
+      assert.match(results, /fourth daily crossing/);
+    }
+    return reply("The winter timetable adds a fourth daily crossing from 3 November 2026 (https://orrinharbour.example/ferries/winter). The dredging permit date was not found: the search timed out.");
+  } }, config, undefined, true, { allowWeb: true });
+  await controller.interact("Research the Orrin Harbour dredging permit approval date and the winter ferry timetable.");
+  // The reworded repeat cost nothing; the other sub-question was searched.
+  assert.deepEqual(searched, ["Orrin Harbour Authority dredging permit approval date", "Orrin Harbour winter ferry timetable 2026"]);
+  assert.equal(events.filter(event => event.type === "web_search_repeat_skipped").length, 1);
+});
+
+test("the per-step evidence digest lists the sources but does not repeat passages still in the conversation", async t => {
+  const config = structuredClone(base);
+  config.interaction = { strategy: "adaptive", maxModelCalls: 10, maxTotalTokens: 400000 };
+  t.mock.method(DocdexClient.prototype, "initialize", async () => ({ repoId: "fixture" }));
+  t.mock.method(DocdexClient.prototype, "waitForIndex", async () => ({ num_docs: 1 }));
+  let searches = 0;
+  t.mock.method(DocdexClient.prototype, "webResearch", async () => ({ web_context: [{ url: `https://lockkeepers.example/bulletin/${++searches}`,
+    content: `Bulletin ${searches}: lock ${searches} on the Varne canal closes for gate replacement from ${searches} February 2027 for ${searches + 2} weeks, with boats diverted through the river section.` }] }));
+  let calls = 0, digests = 0;
+  const { controller } = await fixture(t, { name: "fixture", supportsToolCalls: true, generate: async request => {
+    calls++;
+    const digest = request.messages.find(message => message.role === "user" && message.content.startsWith("Evidence retained from this investigation"));
+    if (digest) {
+      digests++;
+      assert.match(digest.content, /"sources":\[/);
+      // The bulletins are all still in the conversation's tool results.
+      assert.doesNotMatch(digest.content, /"passages"|Bulletin \d/);
+    }
+    if (calls <= 5) return { ...reply(""), toolCalls: [{ id: `web${calls}`, name: "codali", args: { name: "docdex_web_research", args: { query: `Varne canal lock ${calls} closure` } } }] };
+    return reply("Locks 1-5 on the Varne canal close in February 2027 (https://lockkeepers.example/bulletin/1).");
+  } }, config, undefined, true, { allowWeb: true });
+  await controller.interact("Research the Varne canal lock closures in early 2027.");
+  assert.ok(digests >= 1);
+});
+
+test("a held research draft is delivered with what was read after it when the final answer cannot be written", async t => {
+  const config = structuredClone(base);
+  config.interaction = { strategy: "adaptive", maxModelCalls: 14, maxTotalTokens: 200000, timeoutMs: 1_800_000 };
+  t.mock.method(DocdexClient.prototype, "initialize", async () => ({ repoId: "fixture" }));
+  t.mock.method(DocdexClient.prototype, "waitForIndex", async () => ({ num_docs: 1 }));
+  let searches = 0;
+  const pages = [
+    "Working group 7 opened the ballot on revision 4.2 of the sensor interface specification in March 2027.",
+    "The ballot on revision 4.2 drew comments from eleven member bodies on the timing annex.",
+    "Working group 7 announced that revision 4.2 was approved by ballot on 14 May 2027 with 23 votes in favour and 2 against.",
+  ];
+  t.mock.method(DocdexClient.prototype, "webResearch", async () => ({ pages: [{ url: `https://wg7.example/news/${searches + 1}`, content: pages[searches++] }] }));
+  const draft = "Revision 4.2 of the sensor interface specification went to ballot in March 2027 (https://wg7.example/news/1); member bodies commented on the timing annex (https://wg7.example/news/2). The ballot result is not yet established.";
+  let calls = 0, draftWritten = false;
+  const { controller, events } = await fixture(t, { name: "fixture", supportsToolCalls: true, generate: async request => {
+    calls++;
+    if (/Pause the research for one step/.test(request.messages.at(-1)!.content)) { draftWritten = true; return reply(draft); }
+    if (!draftWritten || searches < 3) return { ...reply(""), toolCalls: [{ id: `web${calls}`, name: "codali", args: { name: "docdex_web_research", args: { query: `working group 7 revision 4.2 ballot ${calls}` } } }] };
+    // The research after the draft found the result; then the model service goes down.
+    throw new ModelServiceError("service_unavailable", 504);
+  } }, config, undefined, true, { allowWeb: true, researchDraftShare: 0 });
+  const answer = await controller.interact("Research the ballot on revision 4.2 of the working group 7 sensor interface specification: when it opened and its result.");
+  assert.ok(answer.content.startsWith(draft));
+  assert.match(answer.content, /Found after the answer above was written[\s\S]*https:\/\/wg7\.example\/news\/3\n {3}"Working group 7 announced that revision 4\.2 was approved by ballot on 14 May 2027/);
+  // Pages the draft already had are not listed again.
+  assert.doesNotMatch(answer.content.slice(draft.length), /news\/1|news\/2/);
+  const delivered = events.find(event => event.type === "research_draft_delivered")!;
+  assert.equal(delivered.data.reason, "service_unavailable_504");
+  assert.equal(delivered.data.postDraftPackets, 1);
+});
+
+test("a research answer's audit runs bounded by the time left instead of being skipped when the final call was the slowest", async t => {
+  const config = structuredClone(base);
+  // Two and a half minutes in all: room for the audit, though not 1.5 times the slowest call.
+  config.interaction = { strategy: "adaptive", maxModelCalls: 8, maxTotalTokens: 120000, timeoutMs: 150_000 };
+  t.mock.method(DocdexClient.prototype, "initialize", async () => ({ repoId: "fixture" }));
+  t.mock.method(DocdexClient.prototype, "waitForIndex", async () => ({ num_docs: 1 }));
+  t.mock.method(DocdexClient.prototype, "webResearch", async () => ({ web_context: [{ url: "https://tramways.example/orders/2027-3", content: "Order 2027/3 sets the Line 4 tram speed limit on the bridge at 25 km/h from 1 June 2027." }] }));
+  let calls = 0, audited = false;
+  const answer = "The Line 4 bridge speed limit is 25 km/h from 1 June 2027 (https://tramways.example/orders/2027-3).";
+  const { controller, events } = await fixture(t, { name: "fixture", supportsToolCalls: true, generate: async request => {
+    calls++;
+    if (calls === 1) return { ...reply(""), toolCalls: [{ id: "web", name: "codali", args: { name: "docdex_web_research", args: { query: "Line 4 tram bridge speed limit order" } } }] };
+    if (/Evidence audit/.test(request.messages[0].content)) { audited = true; return reply(answer); }
+    // The final answer was the slowest call of the turn: 200 s.
+    (controller as unknown as { longestModelMs: number }).longestModelMs = 200_000;
+    return reply(answer);
+  } }, config, undefined, true, { allowWeb: true });
+  assert.match((await controller.interact("Research the Line 4 tram bridge speed limit and its start date.")).content, /25 km\/h/);
+  assert.equal(audited, true);
+  assert.ok(events.some(event => event.type === "research_answer_audit_bounded"));
+  assert.ok(!events.some(event => event.type === "research_answer_audit_skipped"));
+});

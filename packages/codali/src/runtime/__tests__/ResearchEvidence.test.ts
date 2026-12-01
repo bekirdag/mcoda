@@ -123,3 +123,36 @@ test("the evidence report names each page read with one short excerpt, never a l
   assert.doesNotMatch(report, /Background paragraph|press office|tiny/);
   assert.equal(evidenceReport([{ source: "calculate", tool: "calculate", passage: "{\"result\":38}" }], "q", "r"), undefined);
 });
+
+test("a reworded web search is recognised as the same search, a different subject or body is not", async () => {
+  const { sameSearch } = await import("../ResearchEvidence.js");
+  // Fresh variant: a harbour authority's dredging permit and a ferry timetable.
+  assert.equal(sameSearch("Orrin Harbour Authority dredging permit approval date", "Orrin Harbour Authority dredging permit approval date announced press release"), true);
+  assert.equal(sameSearch("Orrin Harbour dredging permit approval", "\"dredging permit\" approval Orrin Harbour site:orrinharbour.example"), true);
+  // Same body, other sub-question; same question, other body.
+  assert.equal(sameSearch("Orrin Harbour Authority dredging permit approval date", "Orrin Harbour Authority winter ferry timetable 2026"), false);
+  assert.equal(sameSearch("Orrin Harbour dredging permit approval", "Kessel Port dredging permit approval"), false);
+  // Too few shared terms to call two queries the same.
+  assert.equal(sameSearch("tide tables", "tide tables"), false);
+});
+
+test("only passages that are no longer in the conversation are repeated to the model", async () => {
+  const { evidenceOutsideTranscript } = await import("../ResearchEvidence.js");
+  const kept: ResearchPacket = { source: "https://harbour.example/notices/31", tool: "browser_open", passage: "Notice 31.\nThe dredging permit for the north channel was approved by the board on 9 April 2026 and takes effect on 1 May 2026, subject to the \"seasonal window\" set out in schedule B." };
+  const lost: ResearchPacket = { source: "https://harbour.example/notices/12", tool: "browser_open", passage: "Notice 12. The ferry timetable for the winter season adds a fourth daily crossing from 3 November and removes the late Sunday sailing until the pier works are finished." };
+  // The tool message in the conversation is a JSON envelope around the page JSON: escaped twice.
+  const page = JSON.stringify({ url: kept.source, title: "Notice 31", content: kept.passage });
+  const transcript = ["Research the north channel permit.", JSON.stringify({ tool: "browser_open", ok: true, content: page, truncated: false })];
+  assert.deepEqual(evidenceOutsideTranscript([kept, lost], transcript), [lost]);
+  assert.deepEqual(evidenceOutsideTranscript([kept, lost], [...transcript, lost.passage]), []);
+});
+
+test("evidence read after a draft is listed for delivery with it, short and marked as unchecked", async () => {
+  const { postDraftFindings } = await import("../ResearchEvidence.js");
+  const later: ResearchPacket[] = [{ source: "https://harbour.example/board/minutes-2026-04", tool: "browser_open", passage: "Board minutes. Item 4: the board approved the north channel dredging permit on 9 April 2026 with a seasonal window from May to September. Item 5: any other business." }];
+  const text = postDraftFindings(later, "When was the north channel dredging permit approved, and what window applies?")!;
+  assert.match(text, /^---\nFound after the answer above was written\./);
+  assert.match(text, /1\. https:\/\/harbour\.example\/board\/minutes-2026-04\n {3}"Item 4: the board approved the north channel dredging permit on 9 April 2026/);
+  assert.match(text, /not been checked against the answer above/);
+  assert.equal(postDraftFindings([{ source: "calculate", tool: "calculate", passage: "{\"result\":4}" }], "q"), undefined);
+});

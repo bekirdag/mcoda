@@ -129,12 +129,32 @@ export function selectResearchEvidence(packets: ResearchPacket[], request: strin
  * evidence and not an answer, and quotes at most 25 words from any one source:
  * the sentence that shares most with the request, figures and dates first. */
 export function evidenceReport(packets: ResearchPacket[], request: string, reason: string, maxSources = 30): string | undefined {
+  const ranked = sourceExcerpts(packets, request, maxSources);
+  if (!ranked.length) return undefined;
+  return [`I could not finish writing the answer: ${reason}. What follows is the evidence gathered, not an answer: the pages that were read, each with the one short excerpt closest to the question. Nothing here has been checked against the question as a whole, and points it does not cover remain unanswered.`,
+    "", ...ranked.map(([source, { excerpt }], index) => `${index + 1}. ${source}\n   "${excerpt}"`)].join("\n");
+}
+
+/** What was read after a held draft was written, for delivering with that
+ * draft when the final answer that would have used it is not written. In
+ * cycle 8 two research turns kept reading for minutes after their draft, the
+ * final request then hung, and the draft went out without any of it. */
+export function postDraftFindings(packets: ResearchPacket[], request: string, maxSources = 15): string | undefined {
+  const ranked = sourceExcerpts(packets, request, maxSources);
+  if (!ranked.length) return undefined;
+  return ["---", "Found after the answer above was written. The final answer that would have worked these in could not be written in time, so the pages read since are listed here, each with the short excerpt closest to the question. They have not been checked against the answer above; where one bears on a point there, it is the later evidence.",
+    "", ...ranked.map(([source, { excerpt }], index) => `${index + 1}. ${source}\n   "${excerpt}"`)].join("\n");
+}
+
+/** Per page read, the one sentence (at most 25 words) that shares most with
+ * the request, figures and dates first; best pages first. */
+function sourceExcerpts(packets: ResearchPacket[], request: string, maxSources: number): Array<[string, { excerpt: string; score: number }]> {
   // A search result packet carries several pages as JSON (possibly cut short); read each as its own source.
   const pages = packets.flatMap(packet => /^https?:/.test(packet.source) ? [{ source: packet.source, passage: packet.passage }]
     : [...packet.passage.matchAll(/"url"\s*:\s*"(https?:[^"\s]{1,1000})"\s*,\s*"content"\s*:\s*"((?:[^"\\]|\\.){0,3000})/gu)]
       .map(match => ({ source: match[1], passage: match[2].replace(/\\[nrt]/gu, " ").replace(/\\(["\\/])/gu, "$1") })))
     .filter(page => page.passage.trim().length >= 40);
-  if (!pages.length) return undefined;
+  if (!pages.length) return [];
   const terms = new Set(request.toLowerCase().match(/[\p{L}\p{N}_]{4,}/gu) ?? []);
   const best = new Map<string, { excerpt: string; score: number }>();
   for (const packet of pages) {
@@ -147,10 +167,40 @@ export function evidenceReport(packets: ResearchPacket[], request: string, reaso
       if (!current || score > current.score) best.set(packet.source, { score, excerpt: words.slice(0, 25).join(" ") + (words.length > 25 ? " …" : "") });
     }
   }
-  const ranked = [...best.entries()].sort((a, b) => b[1].score - a[1].score).slice(0, maxSources);
-  if (!ranked.length) return undefined;
-  return [`I could not finish writing the answer: ${reason}. What follows is the evidence gathered, not an answer: the pages that were read, each with the one short excerpt closest to the question. Nothing here has been checked against the question as a whole, and points it does not cover remain unanswered.`,
-    "", ...ranked.map(([source, { excerpt }], index) => `${index + 1}. ${source}\n   "${excerpt}"`)].join("\n");
+  return [...best.entries()].sort((a, b) => b[1].score - a[1].score).slice(0, maxSources);
+}
+
+/** Text compared without JSON escapes, case, spacing or punctuation, so a page
+ * read in a tool result is found again whatever envelope it is in. */
+const flatText = (text: string): string => text.replace(/\\+(?:[nrtbf]|u[0-9a-fA-F]{4})/gu, " ").toLowerCase().replace(/[^\p{L}\p{N}]+/gu, "");
+
+/** The retrieved passages whose text is no longer in the conversation (cut
+ * from a tool result, or carried over from an interrupted turn). Repeating the
+ * passages that are still there in every request went with 3-6 times more
+ * model output per research step in cycle 8, for no new information. */
+export function evidenceOutsideTranscript(packets: ResearchPacket[], transcript: string[]): ResearchPacket[] {
+  const seen = transcript.map(flatText).join("|");
+  return packets.filter(packet => {
+    const text = flatText(packet.passage);
+    if (text.length < 80) return !seen.includes(text);
+    // A stretch from the body, not the start: the start of a result is often
+    // its envelope (url, title), which tool results reformat.
+    const start = Math.floor(text.length * 0.25);
+    return !seen.includes(text.slice(start, start + 80));
+  });
+}
+
+const QUERY_STOPWORDS = new Set(["the", "a", "an", "of", "and", "or", "in", "on", "for", "to", "with", "by", "at", "from", "is", "are", "was", "site", "www", "com", "org", "http", "https"]);
+const queryTerms = (query: string): Set<string> => new Set((query.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? []).filter(term => !QUERY_STOPWORDS.has(term)));
+
+/** Whether two web searches ask for the same thing in other words: nearly all
+ * the terms of the shorter one are in the other. "<product> Health Canada
+ * approval" and "<product> Canada approval press release" are one search; the
+ * same question about another product or another body is not. */
+export function sameSearch(a: string, b: string): boolean {
+  const left = queryTerms(a), right = queryTerms(b);
+  const shared = [...left].filter(term => right.has(term)).length;
+  return shared >= 3 && shared / Math.min(left.size, right.size) >= 0.8;
 }
 
 const OPEN_POINT = /\b(?:unverified|not (?:been )?(?:independently )?verified|unconfirmed|(?:could not|couldn't|can ?not|cannot|was unable to|were unable to|unable to|failed to|did not manage to) (?:be )?(?:independently )?(?:verif(?:y|ied)|confirm(?:ed)?|find|found|locate[d]?|access(?:ed)?|retrieved?|determined?|establish(?:ed)?|open(?:ed)?)|no (?:primary|official|direct|reliable|authoritative) (?:source|page|document|record|figure|confirmation)s? (?:was|were|has been|have been|could be) (?:found|located|retrieved|identified)|(?:was|were) not found (?:during|in) (?:this|the|my) (?:research|search|investigation|review)|remains? (?:unclear|unconfirmed|to be (?:confirmed|verified|determined))|to be (?:confirmed|determined|verified)|tbd)\b/iu;
