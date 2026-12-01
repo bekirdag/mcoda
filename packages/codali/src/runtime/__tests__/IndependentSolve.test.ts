@@ -194,6 +194,38 @@ test("without a dispute the draft's confirmed per-book rate stays protected agai
   assert.ok(Number(events.find(event => event.type === "consistency_answer_audit")?.data.refusedEdits) >= 1);
 });
 
+test("the blind solve is not run when its result could not be used", async t => {
+  // Fresh variant: forklift charging. The solve's disputes reach the audit only
+  // through the draft's figure check; a solve that check cannot follow is waste.
+  const prompt = "A depot runs 14 forklifts, each drawing 2.5 kWh per hour over a 9-hour shift; chargers deliver 6 kW. How many chargers does overnight charging within 8 hours need? Explain the plan in detail.";
+  const fewFigures = ["## Chargers", "Seven chargers cover the overnight window with room to spare.", "## Plan", "Stagger the plugs so no charger sits idle, rotate the trucks that finish their shift first, and log every charge. ".repeat(30).trim()].join("\n\n");
+  const manyFigures = ["## Chargers", "Each truck uses 2.5 × 9 = 22.5 kWh, so 14 trucks need 315 kWh; one charger gives 6 × 8 = 48 kWh, so 315 / 48 = 6.6, round up to 7 chargers.", "## Plan", "Stagger the plugs so no charger sits idle, rotate the trucks that finish their shift first, and log every charge. ".repeat(30).trim()].join("\n\n");
+  const attempt = async (draft: string, maxModelCalls: number) => {
+    let solves = 0;
+    const provider: Provider = { name: "fixture", supportsToolCalls: true, generate: async (request: ProviderRequest) => {
+      const system = request.messages[0]?.content ?? "";
+      if (system.startsWith("Solve the quantitative core")) { solves++; return reply(JSON.stringify({ inputs: [], quantities: [] })); }
+      if (system.startsWith("Check the draft's arithmetic")) return reply(JSON.stringify({ figures: [], targets: [], conflicts: [] }));
+      if (/Internal consistency audit/.test(system)) return reply(JSON.stringify({ edits: [] }));
+      return reply(draft);
+    } };
+    const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "codali-solve-")));
+    const storage = await fs.mkdtemp(path.join(os.tmpdir(), "codali-solve-state-"));
+    t.after(async () => { await fs.rm(root, { recursive: true, force: true }); await fs.rm(storage, { recursive: true, force: true }); });
+    const events: SessionEvent[] = [], cfg = config();
+    cfg.interaction = { ...cfg.interaction!, maxModelCalls };
+    const controller = new SessionController({ workspaceRoot: root, storageRoot: storage, resolved: { config: cfg, hash: orchestrationHash(cfg), source: "test" }, provider, docdex: false, userInstructionsPath: false, onEvent: event => events.push(event) });
+    await controller.interact(prompt);
+    return { solves, skipped: events.find(event => event.type === "independent_solve_skipped")?.data.reason };
+  };
+  // Under 8 figures in the draft: no figure check, so no solve.
+  assert.deepEqual(await attempt(fewFigures, 12), { solves: 0, skipped: "draft_figures" });
+  // One model call left after the draft: the solve would take it and the check could not follow.
+  assert.deepEqual(await attempt(manyFigures, 2), { solves: 0, skipped: "remaining_shared_budget" });
+  // With room for both, the solve runs.
+  assert.equal((await attempt(manyFigures, 12)).solves, 1);
+});
+
 test("an unusable solve costs one request and the audit runs as before", async t => {
   const plainCheck = JSON.stringify({ figures: draftFigures, targets: [], conflicts: [] });
   const script = scripted("I would first compute the per-book rate.", [plainCheck], () => JSON.stringify({ edits: [] }));

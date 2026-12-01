@@ -2926,8 +2926,10 @@ export class SessionController {
      * the previous results stand for the rest. With an independent solve
      * (`lookup`), the same request also reads the draft's value for each named
      * quantity (names only, never the solve's values). */
+    /** Enough figures in a text for the figure check to run on it. */
+    const checkableFigures = (text: string): boolean => (text.match(/\d[\d,.]*/gu) ?? []).length >= 8;
     const answerCheck = async (text: string, pass: number, focus?: { edits: AnswerEdit[]; previous: AnswerCheck | undefined; previousText: string }, lookup: SolvedQuantity[] = []): Promise<(AnswerCheck & { quantities?: ReturnType<typeof parseDraftQuantities> }) | undefined> => {
-      if ((text.match(/\d[\d,.]*/gu) ?? []).length < 8) return undefined;
+      if (!checkableFigures(text)) return undefined;
       const passages = (focus?.edits ?? []).map(edit => edit.replace).filter(passage => passage.trim());
       const removedValues = (focus?.edits ?? []).flatMap(edit => { const after = numberValues(edit.replace); return numberValues(edit.find).filter(value => !after.includes(value)); });
       // Focus only when the edits are a small part of the text and there is an earlier check to stand for the rest.
@@ -2972,13 +2974,25 @@ export class SessionController {
      * never the draft, with named inputs and counted units, evaluated by the
      * calculator. One bounded request; it is the first optional pass dropped
      * when time is short, so the figure check and the audit keep their time. */
-    const independentSolve = async (): Promise<IndependentSolve | undefined> => {
+    const independentSolve = async (draft: string): Promise<IndependentSolve | undefined> => {
       if (numberValues(prompt).length < 3) return undefined;
+      // The solve is compared through the draft's figure check: when that
+      // check cannot run (too few figures, or no budget left for it after the
+      // solve), the solve's result would be dropped, so it is not run.
+      if (!checkableFigures(draft)) { await this.emit("independent_solve_skipped", { reason: "draft_figures" }, false); return undefined; }
       const request: ProviderRequest = { messages: [
         { role: "system", content: INDEPENDENT_SOLVE_PROMPT },
         { role: "user", content: JSON.stringify({ request: prompt }) },
       ], toolChoice: "none", maxTokens: Math.min(limits.maxOutputTokens, 8192), temperature: 0, signal };
-      if (!auditBudget(request)) { await this.emit("independent_solve_skipped", { reason: "remaining_shared_budget" }, false); return undefined; }
+      const checkRequest: ProviderRequest = { messages: [
+        { role: "system", content: `${FIGURE_EXTRACTION_PROMPT}${QUANTITY_LOOKUP_RULE}` },
+        { role: "user", content: JSON.stringify({ request: prompt, draft }) },
+      ], toolChoice: "none", maxTokens: Math.min(limits.maxOutputTokens, 16384), temperature: 0, signal };
+      const usage = this.turnUsage();
+      // Both requests, each with a full output allowance (as auditBudget counts one), plus room for the quantity list.
+      const bothFit = usage.modelCalls + 2 <= limits.maxModelCalls
+        && estimateContextTokens(request) + estimateContextTokens(checkRequest) + 2048 + 2 * limits.maxOutputTokens <= limits.maxTotalTokens - usage.tokens;
+      if (!auditBudget(request) || !bothFit) { await this.emit("independent_solve_skipped", { reason: "remaining_shared_budget" }, false); return undefined; }
       const neededMs = Math.max(this.longestModelMs * 1.5, 60_000), windowMs = this.optionalPassWindowMs();
       if (windowMs < neededMs * 3) { await this.emit("independent_solve_skipped", { reason: "deadline", remainingMs: Math.max(0, Math.round(windowMs)), neededMs: Math.round(neededMs * 3) }, false); return undefined; }
       await this.emit("interaction_progress", { message: "Solving the request's figures independently" }, false);
@@ -2990,7 +3004,7 @@ export class SessionController {
     };
     const consistencyAudit = async (decision: InteractionDecision): Promise<InteractionDecision> => {
       if (decision.mode !== "answer" || !longProse(decision)) return decision;
-      const solve = await independentSolve();
+      const solve = await independentSolve(decision.reply);
       const lookup = solve?.quantities.filter(quantity => quantity.value !== undefined) ?? [];
       const draftCheck = await answerCheck(decision.reply, 0, undefined, lookup);
       // Two methods, compared by quantity name: the draft's figure and the blind solve's.
