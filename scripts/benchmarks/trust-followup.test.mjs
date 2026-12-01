@@ -69,6 +69,8 @@ test('calculation tool baseline executes the same pure tool without starting Doc
   const result = await json(path.join(root, 'result.json'));
   assert.equal(result.error, undefined); assert.equal(result.content, '{"answer":3}');
   assert.equal(result.usage.modelCalls, 2); assert.equal(result.usage.toolCalls, 1); assert.equal(result.workspacePreserved, true);
+  // Reported as Codali's reportedUsage: settled tokens, and unknown-outcome reservations apart (none here).
+  assert.equal(result.usage.tokens, 30); assert.equal(result.usage.unverifiedTokens, 0);
   assert.equal(requests.length, 2);
   for (const request of requests) {
     assert.deepEqual(request.tools.map(tool => tool.function.name), ['calculate']);

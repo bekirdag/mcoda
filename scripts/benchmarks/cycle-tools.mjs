@@ -248,6 +248,14 @@ const median = values => { const sorted = [...values].sort((a, b) => a - b); ret
  * scheduler that expired before dispatch) releases its reservation in both arms;
  * a 504 keeps it, since the upstream may have generated. unverifiedTokens then
  * counts only calls whose outcome is truly unknown.
+ * Where each arm's usage comes from: in the workflow/study harnesses the Codali
+ * arm is accountedUsage over its event ledger (candidateWorkflowUsage) and the
+ * raw arm workflowAccounting().snapshot(); in trust-attempt the Codali arm is
+ * SessionController.reportedUsage() and the raw arm its own ledger. All four
+ * report usage.tokens without unknown-outcome reservations and those apart as
+ * usage.unverifiedTokens. Codali's budget (usageSnapshot, reconcileUsage) still
+ * charges them; only the report separates them. Older results without the field
+ * fall back to tokens - verified.
  */
 export const costReport = (attempts, gold) => {
   const rubrics = new Map(gold.map(item => [item.id, item])), groups = {};
@@ -256,7 +264,7 @@ export const costReport = (attempts, gold) => {
     const bucket = ((groups[category(entry.task, rubrics.get(id))] ??= {})[arm] ??= { attempts: 0, tokens: [], minutes: [], errors: 0, unverified: 0 });
     bucket.attempts++; if (result.error) bucket.errors++;
     const verified = (result.usage?.inputTokens ?? 0) + (result.usage?.outputTokens ?? 0);
-    // Since .48 both arms report unknown-outcome reservations as usage.unverifiedTokens (no longer inside usage.tokens).
+    // Since .48 every harness reports unknown-outcome reservations as usage.unverifiedTokens, outside usage.tokens (see above).
     if (Number.isFinite(result.usage?.inputTokens)) { bucket.tokens.push(verified); bucket.unverified += Number.isFinite(result.usage.unverifiedTokens) ? result.usage.unverifiedTokens : Math.max(0, (result.usage.tokens ?? verified) - verified); }
     if (Number.isFinite(result.elapsedMs)) bucket.minutes.push(result.elapsedMs / 60000);
   }

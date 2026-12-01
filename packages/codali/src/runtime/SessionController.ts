@@ -686,6 +686,17 @@ export class SessionController {
     this.conversation = result.messages;
   }
   usageSnapshot(): SessionUsage { return { ...this.usage, estimated: this.usage.estimated || this.reservations.size > 0 }; }
+  /** Usage as reported to a reader or a benchmark: `tokens` are those of calls
+   * whose outcome is settled (reported, or estimated for a completed call), and
+   * `unverifiedTokens` the reservations of calls whose outcome is unknown (a
+   * gateway 504, a lost connection, a call still pending), as UsageReconciliation's
+   * accountedUsage and the raw benchmark arm report them. The budget
+   * (usageSnapshot, and the transcript's usage events) keeps charging both. */
+  reportedUsage(): SessionUsage & { unverifiedTokens: number } {
+    const usage = this.usageSnapshot();
+    const unverifiedTokens = Math.min(usage.tokens, [...this.reservations.values()].reduce((sum, value) => sum + value, 0));
+    return { ...usage, tokens: usage.tokens - unverifiedTokens, unverifiedTokens };
+  }
   async reconcileUsage(): Promise<Record<string, unknown>> {
     if (!this.sessionId || this.busy) return { deferred: this.busy ? "A turn is running" : "No active session" };
     const active = new AbortController(); this.active = active;

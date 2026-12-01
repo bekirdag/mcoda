@@ -1173,6 +1173,24 @@ test("status and live usage retain estimated accounting for an unresolved earlie
   assert.equal((events.filter(e => e.type === "usage").at(-1)!.data.usage as { estimated: boolean }).estimated, true);
 });
 
+test("reported usage keeps the reservation of a call with an unknown outcome apart from the tokens used", async t => {
+  // Fresh variant: the first response is lost after dispatch, the second completes with a usage report.
+  let calls = 0;
+  const { controller } = await fixture(t, { name: "fixture", generate: async () => {
+    if (++calls === 1) throw new Error("Connection dropped after dispatch");
+    return { ...decision("answer", "Done."), usage: { inputTokens: 40, outputTokens: 2, totalTokens: 42 } };
+  } });
+  await assert.rejects(controller.interact("first"), /Connection dropped/);
+  const lost = controller.reportedUsage();
+  assert.equal(lost.tokens, 0); assert.ok(lost.unverifiedTokens > 0);
+  assert.equal(lost.unverifiedTokens, controller.usageSnapshot().tokens, "the budget still charges the reservation");
+  await controller.interact("second");
+  const after = controller.reportedUsage();
+  assert.equal(after.unverifiedTokens, lost.unverifiedTokens);
+  assert.equal(after.tokens, controller.usageSnapshot().tokens - lost.unverifiedTokens);
+  assert.ok(after.tokens >= 42);
+});
+
 test("optional calculator uses real receipts and leaves the final shared call for answering", async t => {
   const config = structuredClone(base); config.interaction = { calculator: true, maxModelCalls: 3 };
   let calls = 0;
