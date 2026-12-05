@@ -106,3 +106,30 @@ test("review compression preserves distinct criteria and binds only the reviewab
   const alternate = { ...context, goal: "Different objective. " + "details ".repeat(120) };
   assert.deepEqual(reviewPromptContext(alternate, input.currentHashes).requirements, context.requirements);
 });
+
+test("a phased prerequisite retains scoped criteria and the final task reviews the deferred goal", () => {
+  const state = createWorkState("Deliver a restorable export.");
+  state.requirements.push({ id: "encode", description: "Encode the records.", required: true },
+    { id: "restore", description: "Restore the exported records.", required: true });
+  replaceWorkPlan(state, [
+    { id: "encode", title: "Export", requirementIds: ["R1", "encode"], dependsOn: [], allowedPaths: ["encoder"] },
+    { id: "restore", title: "Round trip", requirementIds: ["restore"], dependsOn: ["encode"], allowedPaths: ["decoder"] },
+  ]);
+  const input = { changedPaths: ["encoder", "decoder"], observedPaths: [], contextPaths: [], currentHashes: {} };
+  const [first, last] = state.tasks;
+  const early = taskReviewContext(state, first, input);
+  assert.equal(early.reviewScope, "assigned_task");
+  assert.equal(early.deferredGoalCriterion, "R1");
+  assert.deepEqual(early.requirements.map(r => r.id), ["encode"]);
+  assert.deepEqual(early.changedPaths, ["encoder"]);
+  assert.deepEqual(first.requirementIds, ["R1", "encode"]);
+  first.status = "verified";
+  first.evidenceIds = ["proof"];
+  state.evidence.push({ id: "proof", kind: "review", ok: true, taskId: first.id, summary: "Encoder assessed", at: "",
+    criterionIds: first.requirementIds, inputHashes: {}, deferredGoalCriterion: "R1" });
+  const final = taskReviewContext(state, last, input);
+  assert.equal(final.reviewScope, "whole_goal");
+  assert.equal(final.goal, state.originalObjective);
+  assert.deepEqual(final.requirements, state.requirements);
+  assert.deepEqual(final.changedPaths, input.changedPaths);
+});

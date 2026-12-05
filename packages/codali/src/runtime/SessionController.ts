@@ -2184,7 +2184,7 @@ export class SessionController {
         const assessment = await assess(owner, ownerScope, previous?.summary ?? "Reassess the assigned criteria against the final workspace.", assessments);
         if (!assessment.passed) return { verified: false, receiptRefs,
           findings: assessment.findings.map(finding => `Final assessment of ${owner.id}: ${finding}`) };
-        assessments.push({ taskId: owner.id, criterionIds: [...owner.requirementIds],
+        assessments.push({ taskId: owner.id, criterionIds: ownerScope.requirements.map(r => r.id),
           sourcePaths: ownerScope.reviewPaths.filter(file => ownerScope.sourceRoles[file] !== "read_only_context"),
           workspaceSnapshotHash: reviewWorkspaceHash(current) });
       }
@@ -2202,7 +2202,7 @@ export class SessionController {
     await this.update(state => {
       const evidence = { id: randomUUID(), taskId: task.id, criterionIds: task.requirementIds, kind: "review" as const, ok: true, summary: args.summary, inputHashes: current, at: new Date().toISOString() };
       if (integrationCoverage) recordIntegratedWorkEvidence(state, task.id, args.attemptId, evidence, integrationCoverage);
-      else recordWorkEvidence(state, task.id, args.attemptId, evidence);
+      else recordWorkEvidence(state, task.id, args.attemptId, { ...evidence, deferredGoalCriterion: scope.deferredGoalCriterion });
       verifyWorkTask(state, task.id, args.attemptId, current);
     });
     // Delivery documents the request names belong with the first runnable

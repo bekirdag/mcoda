@@ -59,6 +59,8 @@ export interface EvidenceReceipt {
   invocationId?: string;
   inputHashes: Record<string, string>;
   at: string;
+  /** Assigned to this prerequisite but deferred to final integration at the same snapshot. */
+  deferredGoalCriterion?: string;
   /** A fresh whole-goal assessment, with prior task proofs retained for audit. */
   integrationReview?: {
     id: string;

@@ -89,15 +89,30 @@ export const refreshReadyTasks = (state: WorkState): void => {
   }
 };
 
-/** Validate the execution plan at admission and when resuming old sessions.
- * Storage validation remains compatible with plans that predate this guard. */
+/** Detect a prerequisite whose whole-goal criterion includes later work.
+ * Its own criteria can be reviewed now, but the goal needs final integration. */
+export function deferredGoalCriterion(state: WorkState, task: WorkTask): string | undefined {
+  const root = state.requirements.find(r => r.description === state.originalObjective && task.requirementIds.includes(r.id));
+  if (root && state.tasks.some(other => !["cancelled", "superseded"].includes(other.status) && taskDependencies(state, other).includes(task.id))) return root.id;
+}
+
+export function needsDeferredIntegration(state: WorkState, task: WorkTask): boolean {
+  const others = state.tasks.filter(other => other.id !== task.id && !["cancelled", "superseded"].includes(other.status));
+  return others.every(other => other.status === "verified") && others.some(other => state.evidence.some(e =>
+    other.evidenceIds.includes(e.id) && e.ok && e.deferredGoalCriterion));
+}
+
 export function assertWholeGoalOrder(state: WorkState): void {
-  const root = state.requirements.find(r => r.description === state.originalObjective);
-  if (!root) return;
-  const unfinished = state.tasks.filter(task => !["verified", "cancelled", "superseded"].includes(task.status));
-  const prerequisites = new Set(unfinished.flatMap(task => taskDependencies(state, task)));
-  const early = unfinished.find(task => prerequisites.has(task.id) && task.requirementIds.includes(root.id));
-  if (early) throw new Error(`Whole-goal criterion ${root.id} on prerequisite ${early.id} would require a final review before dependent work can run. Put ${root.id} only on final integration, give prerequisites their own scoped criteria, or combine implementation and verification in one task. Release an active attempt with work_release before revising the plan.`);
+  for (const task of state.tasks.filter(t => !["verified", "cancelled", "superseded"].includes(t.status))) {
+    const root = deferredGoalCriterion(state, task);
+    if (!root) continue;
+    const local = task.requirementIds.filter(id => id !== root);
+    // An owner cannot establish the same obligation that its successor needs
+    // the owner to finish before it can perform.
+    const overlap = state.tasks.some(other => !["verified", "cancelled", "superseded"].includes(other.status)
+      && taskDependencies(state, other).includes(task.id) && other.requirementIds.some(id => local.includes(id)));
+    if (!local.length || overlap) throw new Error(`Whole-goal criterion ${root} on prerequisite ${task.id} would require a final review before dependent work can run. Give the prerequisite distinct scoped criteria and put ${root} on final integration, or combine implementation and verification in one task. Release an active attempt with work_release before revising the plan.`);
+  }
 }
 
 export const replaceWorkPlan = (state: WorkState, tasks: Array<Pick<WorkTask, "id" | "title" | "requirementIds" | "dependsOn" | "allowedPaths" | "phaseId">>, phases = state.phases ?? [], reason = "Task plan refined"): void => {
@@ -241,7 +256,7 @@ export const verifyWorkTask = (state: WorkState, taskId: string, attemptId: stri
 export const recordIntegratedWorkEvidence = (state: WorkState, taskId: string, attemptId: string,
   evidence: EvidenceReceipt, coverage: { goalRevision: number; planRevision: number; criterionIds: string[] }): void => {
   const task = assertWorkAttempt(state, taskId, attemptId);
-  assert(state.requirements.some(r => task.requirementIds.includes(r.id) && r.description === state.originalObjective), "Integration review requires the whole-goal owner");
+  assert(state.requirements.some(r => task.requirementIds.includes(r.id) && r.description === state.originalObjective) || needsDeferredIntegration(state, task), "Integration review requires the whole-goal owner");
   assert(coverage.goalRevision === state.goalRevision && coverage.planRevision === (state.planRevision ?? 1), "Integration review has a stale goal or plan revision");
   assert(coverage.criterionIds.length === state.requirements.length && new Set(coverage.criterionIds).size === coverage.criterionIds.length
     && state.requirements.every(r => coverage.criterionIds.includes(r.id)), "Integration review must cover every canonical criterion");
@@ -332,7 +347,7 @@ export const completeWorkGoal = (state: WorkState, currentHashes: Record<string,
   assert(state.tasks.every(t => ["verified", "cancelled", "superseded"].includes(t.status)), "Required task work remains");
   for (const criterion of state.requirements.filter(r => r.required)) {
     const tasks = state.tasks.filter(t => t.requirementIds.includes(criterion.id) && t.status === "verified");
-    assert(tasks.length > 0 && tasks.every(t => state.evidence.some(e => t.evidenceIds.includes(e.id) && e.ok && e.criterionIds.includes(criterion.id) && Object.entries(e.inputHashes).every(([file, hash]) => currentHashes[file] === hash))), `Unverified/stale criterion: ${criterion.id}`);
+    assert(tasks.length > 0 && tasks.every(t => state.evidence.some(e => t.evidenceIds.includes(e.id) && e.ok && e.deferredGoalCriterion !== criterion.id && e.criterionIds.includes(criterion.id) && Object.entries(e.inputHashes).every(([file, hash]) => currentHashes[file] === hash))), `Unverified/stale criterion: ${criterion.id}`);
   }
   state.status = "completed";
 };

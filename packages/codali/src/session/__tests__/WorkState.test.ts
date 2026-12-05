@@ -16,7 +16,7 @@ for (const phased of [false, true]) {
       { id: "build", title: "Build", dependsOn: [], exitRequirementIds: ["export"] },
       { id: "check", title: "Check", dependsOn: ["build"], exitRequirementIds: ["roundtrip"] },
     ] : [];
-    const build = { ...task("implement"), phaseId: phased ? "build" : undefined, requirementIds: ["R1", "export"] };
+    const build = { ...task("implement"), phaseId: phased ? "build" : undefined, requirementIds: ["R1", "export", "roundtrip"] };
     const check = { ...task("restore", phased ? [] : ["implement"]), phaseId: phased ? "check" : undefined, requirementIds: ["roundtrip"] };
     replaceWorkPlan(state, [build, check], phases);
     const persisted = structuredClone(state);
@@ -29,6 +29,31 @@ for (const phased of [false, true]) {
     assert.deepEqual(state.tasks.map(t => t.status), ["ready", "planned"]);
   });
 }
+
+test("deferred whole-goal evidence requires independent integration before completion", () => {
+  const state = createWorkState("Deliver an exporter with round-trip verification.");
+  state.requirements.push({ id: "encode", description: "Export records", required: true },
+    { id: "restore", description: "Restore records", required: true });
+  replaceWorkPlan(state, [{ ...task("encode"), requirementIds: ["R1", "encode"] },
+    { ...task("restore", ["encode"]), requirementIds: ["restore"] }]);
+  assertWholeGoalOrder(state);
+  const proof = (id: string): EvidenceReceipt => ({ id: `proof-${id}`, kind: "review", ok: true, taskId: id,
+    at: new Date().toISOString(), summary: id, criterionIds: state.tasks.find(task => task.id === id)!.requirementIds,
+    inputHashes: {} });
+  const first = claimWorkTask(state, "encode").attemptId!;
+  recordWorkEvidence(state, "encode", first, { ...proof("encode"), deferredGoalCriterion: "R1" });
+  verifyWorkTask(state, "encode", first, {});
+  const last = claimWorkTask(state, "restore").attemptId!;
+  const scopedOnly = structuredClone(state);
+  recordWorkEvidence(scopedOnly, "restore", last, proof("restore"));
+  verifyWorkTask(scopedOnly, "restore", last, {});
+  assert.throws(() => completeWorkGoal(scopedOnly, {}), /Unverified\/stale criterion: R1/);
+  recordIntegratedWorkEvidence(state, "restore", last, proof("restore"), { goalRevision: state.goalRevision,
+    planRevision: state.planRevision!, criterionIds: state.requirements.map(r => r.id) });
+  verifyWorkTask(state, "restore", last, {});
+  completeWorkGoal(state, {});
+  assert.equal(state.status, "completed");
+});
 
 test("scope recovery retains contracts and history but fences old attempts atomically", () => {
   const state = createWorkState("Implement the original contract");
