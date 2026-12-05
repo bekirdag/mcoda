@@ -43,7 +43,9 @@ export async function readReviewSourcePage(root: string, relative: string, expec
   if (!Number.isSafeInteger(offset) || offset < 0) throw new Error('Invalid review source offset');
   const source = await readReviewSource(root, relative, expectedHash, 128 * 1024);
   if (source.truncated) return { path: relative, offset, content: source.content, truncated: true, unavailable: true };
-  if (offset > source.content.length) throw new Error(`Review source offset exceeds the file length: ${relative}`);
+  // A mistaken cursor must not discard the other pages in the review round.
+  if (offset > source.content.length) return { path: relative, offset, truncated: false, unavailable: true,
+    content: `[Offset ${offset} is past the end of this ${source.content.length}-character file. Request its next unread page by omitting offset.]` };
   const content = source.content.slice(offset, offset + REVIEW_PAGE_CHARS);
   const truncated = offset + content.length < source.content.length;
   return { path: relative, offset, content, truncated, ...(truncated ? { nextOffset: offset + content.length } : {}) };

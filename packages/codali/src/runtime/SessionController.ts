@@ -14,7 +14,7 @@ import { coverageNote, ledgerGuidance, openItems, readPageKeys, requestedItems, 
 import { retainRootCoverage } from "./PlanCoverage.js";
 import { SessionStore } from "../session/SessionStore.js";
 import { atomicWriteJson, withStateLock } from "../session/AtomicState.js";
-import { activeWorkContext, amendWorkGoal, assertWorkAttempt, claimWorkTask, completeWorkGoal, recordDecision, recordIntegratedWorkEvidence, recordWorkEvidence, refreshReadyTasks, refreshStaleEvidence, releaseWorkTask, rescopeWorkTask, reopenVerifiedTask, replaceWorkPlan, updateWorkPlan, verifyWorkTask } from "../session/WorkState.js";
+import { assertWholeGoalOrder, activeWorkContext, amendWorkGoal, assertWorkAttempt, claimWorkTask, completeWorkGoal, recordDecision, recordIntegratedWorkEvidence, recordWorkEvidence, refreshReadyTasks, refreshStaleEvidence, releaseWorkTask, rescopeWorkTask, reopenVerifiedTask, replaceWorkPlan, updateWorkPlan, verifyWorkTask } from "../session/WorkState.js";
 import type { WorkState, WorkTask } from "../session/WorkTypes.js";
 import { formatInstructionBlocks, loadInstructionBlocks } from "../session/InstructionLoader.js";
 import { SkillCatalog } from "../session/SkillCatalog.js";
@@ -1299,12 +1299,9 @@ export class SessionController {
         const active = this.state?.tasks.some(task => task.status === "running");
         // Keep core schemas stable across claims. Some native parsers return an
         // undeclared call as text, bypassing actionable execution-gate errors.
-        request = { ...request, tools: request.tools?.filter(tool => this.enabledTools.has(tool.name) || active && tool.name === "delegate_helper")
+        const available = new Set(this.availableExecutionTools().map(tool => tool.name));
+        request = { ...request, tools: request.tools?.filter(tool => available.has(tool.name) && (this.enabledTools.has(tool.name) || active && tool.name === "delegate_helper"))
           .map(tool => ({ ...tool, inputSchema: compactToolSchema(tool.inputSchema) as Record<string, unknown> })) };
-        if (this.gate.profile === "plan") request.tools = request.tools?.filter(tool => !isExecutionWorkTool(tool.name));
-        // Tools this session can never be allowed to run are not offered.
-        request.tools = request.tools?.filter(tool => { const registered = this.registry.list().find(candidate => candidate.name === tool.name); return !registered || this.gate.couldAuthorize(toolDescriptorFor(registered)); });
-        if (this.docdex && !this.docdexReady) request.tools = request.tools?.filter(tool => !tool.name.startsWith("docdex_") && !["write_file", "create_directory", "run_shell"].includes(tool.name));
       }
       const limits = this.limits();
       if (lead) {
@@ -1590,6 +1587,17 @@ export class SessionController {
     } };
   }
 
+  private hostAllowsTool(name: string): boolean {
+    return name.startsWith("work_") || ["tools_discover", "tools_enable"].includes(name)
+      || (!this.runContext?.deniedTools?.includes(name) && (!this.runContext?.allowedTools || this.runContext.allowedTools.includes(name)));
+  }
+
+  private availableExecutionTools(): ToolDescriptor[] {
+    return this.registry.catalog().filter(tool => this.hostAllowsTool(tool.name) && this.gate.couldAuthorize(tool)
+      && !(this.gate.profile === "plan" && isExecutionWorkTool(tool.name))
+      && !(this.docdex && !this.docdexReady && (tool.name.startsWith("docdex_") || ["write_file", "create_directory", "run_shell"].includes(tool.name))));
+  }
+
   private async beforeTool(tool: ToolDescriptor, args: unknown): Promise<void> {
     await this.checkProjectTask();
     this.active?.signal.throwIfAborted();
@@ -1599,7 +1607,7 @@ export class SessionController {
     if (this.turnUsage().toolCalls >= limits.maxToolCalls) throw new Error("Shared tool budget exhausted");
     this.usage.toolCalls += 1; // Rejected attempts consume budget and are auditable too.
     await this.emit("usage", { usage: this.usageSnapshot() });
-    if (!tool.name.startsWith("work_") && !["tools_discover", "tools_enable"].includes(tool.name) && (this.runContext?.deniedTools?.includes(tool.name) || this.runContext?.allowedTools && !this.runContext.allowedTools.includes(tool.name))) throw new ToolExecutionError("tool_permission_denied", "Tool excluded by the host or repository policy");
+    if (!this.hostAllowsTool(tool.name)) throw new ToolExecutionError("tool_permission_denied", "Tool excluded by the host or repository policy");
     try { await this.gate.authorize(tool, args, signal); }
     finally { await this.emit("authorization_state", { configHash: this.options.resolved.hash, grants: this.gate.exportGrants() }); }
     if (this.persistenceError) throw this.persistenceError;
@@ -1903,9 +1911,16 @@ export class SessionController {
     const taskSchema = { type: "array", items: { type: "object", properties: { id: str, title: str, phaseId: str, requirementIds: strings, dependsOn: strings, allowedPaths: strings }, required: ["id", "title", "requirementIds", "dependsOn", "allowedPaths"], additionalProperties: false } };
     const phaseSchema = { type: "array", items: { type: "object", properties: { id: str, title: str, dependsOn: strings, exitRequirementIds: strings }, required: ["id", "title", "dependsOn", "exitRequirementIds"], additionalProperties: false } };
     return [
-      tool("tools_discover", "List additional available tool names and descriptions. Use tools_enable to load schemas for media, web research, memory and other optional capabilities. Authorization still applies when executing them.", {}, [], async () => this.registry.list().map(t => ({ name: t.name, description: t.description.slice(0, 180), capability: t.capability, enabled: this.enabledTools.has(t.name) }))),
-      tool("tools_enable", "Expose schemas for named tools discovered through tools_discover. This does not grant execution permission.", { names: strings }, ["names"], async args => { const available = new Set(this.registry.list().map(t => t.name)); for (const name of args.names) { if (!available.has(name)) throw new Error(`Unknown tool: ${name}`); this.enabledTools.add(name); } return { enabled: args.names }; }),
-      tool("work_refine", "Add criteria and task dependencies before implementation. Existing R1 is retained automatically; send only new criteria. Use phases with exit criteria for larger work; keep small tasks flat. Record constraints and non-goals from the request.", { requirements: { type: "array", items: { type: "object", properties: { id: str, description: str }, required: ["id", "description"], additionalProperties: false } }, constraints: strings, nonGoals: strings, tasks: taskSchema, phases: phaseSchema, reason: str }, ["requirements", "constraints", "nonGoals", "tasks"], async args => { await this.update(state => { for (const requirement of args.requirements as Array<{ id: string; description: string }>) { const existing = state.requirements.find(r => r.id === requirement.id); if (existing && existing.description !== requirement.description) throw new Error(`Cannot replace existing requirement ${requirement.id}; use a new criterion ID`); if (!existing) state.requirements.push({ ...requirement, required: true }); } state.constraints = [...new Set([...state.constraints, ...args.constraints])]; state.nonGoals = [...new Set([...state.nonGoals, ...args.nonGoals])]; replaceWorkPlan(state, completePlan(args.tasks), args.phases, args.reason); }); return planReceipt(); }),
+      tool("tools_discover", "List additional available tool names and descriptions. Use tools_enable to load schemas for media, web research, memory and other optional capabilities. Authorization still applies when executing them.", {}, [], async () => this.availableExecutionTools().map(t => ({ name: t.name, description: t.description.slice(0, 180), capability: t.capability, enabled: this.enabledTools.has(t.name) }))),
+      tool("tools_enable", "Expose schemas for named tools discovered through tools_discover. This does not grant execution permission.", { names: strings }, ["names"], async args => {
+        const names: string[] = args.names;
+        const available = new Set(this.availableExecutionTools().map(tool => tool.name));
+        const unavailable = names.filter(name => !available.has(name));
+        if (unavailable.length) throw new ToolExecutionError("tool_permission_denied", `Unavailable in this session: ${unavailable.join(", ")}. No tools were enabled. Use tools_discover for permitted names and choose an available alternative.`);
+        for (const name of names) this.enabledTools.add(name);
+        return { enabled: names };
+      }),
+      tool("work_refine", "Add criteria and task dependencies before implementation. Existing R1 is retained automatically; send only new criteria. Use phases with exit criteria for larger work; keep small tasks flat. Record constraints and non-goals from the request.", { requirements: { type: "array", items: { type: "object", properties: { id: str, description: str }, required: ["id", "description"], additionalProperties: false } }, constraints: strings, nonGoals: strings, tasks: taskSchema, phases: phaseSchema, reason: str }, ["requirements", "constraints", "nonGoals", "tasks"], async args => { await this.update(state => { for (const requirement of args.requirements as Array<{ id: string; description: string }>) { const existing = state.requirements.find(r => r.id === requirement.id); if (existing && existing.description !== requirement.description) throw new Error(`Cannot replace existing requirement ${requirement.id}; use a new criterion ID`); if (!existing) state.requirements.push({ ...requirement, required: true }); } state.constraints = [...new Set([...state.constraints, ...args.constraints])]; state.nonGoals = [...new Set([...state.nonGoals, ...args.nonGoals])]; replaceWorkPlan(state, completePlan(args.tasks), args.phases, args.reason); assertWholeGoalOrder(state); }); return planReceipt(); }),
       tool("work_status", "Inspect bounded canonical records. Page with offset/limit or taskIds/requirementIds. Retrieve exact JSON with record and optional recordId, then textOffset until nextTextOffset is null. Omit recordId to read that entire record collection in chunks. Receipt lookup uses receiptsOnly:true, receiptTools and offset/limit, newest first. Omitted records remain mandatory.", { offset: { type: "integer", minimum: 0 }, limit: { type: "integer", minimum: 1, maximum: 50 }, taskIds: strings, requirementIds: strings, record: { type: "string", enum: ["goal", "task", "requirement", "decision", "phase", "constraints"] }, recordId: str, textOffset: { type: "integer", minimum: 0 }, textLimit: { type: "integer", minimum: 1, maximum: 6000 }, receiptsOnly: { type: "boolean" }, receiptTools: strings }, [], async args => {
         const matching = [...this.receipts.values()].filter(r => !args.receiptTools || args.receiptTools.includes(r.tool)).reverse();
         const receiptOffset = args.receiptsOnly ? args.offset ?? 0 : 0; const receiptLimit = args.receiptsOnly ? args.limit ?? 20 : 20;
@@ -1917,9 +1932,13 @@ export class SessionController {
         return { state: this.state ? workStatusPage(this.state, args) : undefined, receipts: args.record ? [] : receipts.slice(0, 3) };
       }),
       tool("work_plan", "Plan tasks with workspace-relative paths. mode:update changes/adds only named tasks/phases and retains all others; use it to scope a steering task or add dependencies. Default mode:replace requires the complete plan, including unchanged verified tasks. Release any active claim first.", { tasks: taskSchema, phases: phaseSchema, reason: str, mode: { type: "string", enum: ["replace", "update"] } }, ["tasks"], async args => {
-        await this.update(state => (args.mode === "update" ? updateWorkPlan : replaceWorkPlan)(state, args.mode === "update" ? args.tasks : completePlan(args.tasks), args.phases, args.reason)); return planReceipt();
+        await this.update(state => {
+          (args.mode === "update" ? updateWorkPlan : replaceWorkPlan)(state, args.mode === "update" ? args.tasks : completePlan(args.tasks), args.phases, args.reason);
+          assertWholeGoalOrder(state);
+        }); return planReceipt();
       }),
       tool("work_claim", "Claim one ready task before working. For a localized initial T1 task, optionally provide allowedPaths for implementation AND tests to record scope and claim in one operation. Later scope changes require work_release/work_plan.", { taskId: str, allowedPaths: strings }, ["taskId"], async args => {
+        assertWholeGoalOrder(this.state!);
         const owner = this.state?.tasks.find(task => ["running", "review_pending"].includes(task.status));
         if (owner && owner.id === args.taskId && owner.status === "running" && owner.leaseExpiresAt && Date.parse(owner.leaseExpiresAt) > Date.now() && (args.allowedPaths === undefined
           || JSON.stringify([...args.allowedPaths].sort()) === JSON.stringify([...owner.allowedPaths].sort()))) {
@@ -2064,6 +2083,7 @@ export class SessionController {
     let task: WorkTask;
     try { task = assertWorkAttempt(this.state!, args.taskId, args.attemptId); }
     catch (error) { throw new Error(`${error instanceof Error ? error.message : String(error)}. ${this.activeAttemptGuidance()}`); }
+    assertWholeGoalOrder(this.state!);
     let invocationIds = args.invocationIds;
     if (invocationIds === undefined) {
       invocationIds = automaticVerificationReceipts([...this.receipts.values()], task.id, args.attemptId).map(receipt => receipt.id);
@@ -4047,13 +4067,33 @@ export class SessionController {
       }
       this.messages = [...await this.compactMessages(), { role: "user", content: prompt ?? "Continue the current goal from its checkpoint." }];
       this.finalAttempts = 0;
+      let markupRepairs = 0;
+      let toolCountAtRepair = -1;
+      let protocolHandoff: string | undefined;
       await this.emit("turn_started", { effort: this.effort, permissions: this.gate.profile });
       const result = await runCodaliTask({
         task: this.state.objective, messages: this.messages, workspace: { root: this.workspaceRoot },
         provider: { name: "openai-compatible", model: "configured:lead" }, providerInstance: this.provider(), toolRegistry: this.registry, signal,
         onMessages: async messages => { this.messages = messages; await this.emit("conversation_state", { messages: await this.compactMessages() }); },
-        continueAfterFinal: () => {
+        continueAfterFinal: async message => {
           if (this.state?.status !== "active" || this.gate.profile === "plan") return undefined;
+          if (/^\s*<tool_call>[\s\S]*<\/tool_call>\s*$/u.test(message.content)) {
+            const toolCount = this.turnUsage().toolCalls;
+            if (toolCount !== toolCountAtRepair) markupRepairs = 0;
+            toolCountAtRepair = toolCount;
+            const name = /<function=([A-Za-z0-9_.-]+)>|"name"\s*:\s*"([A-Za-z0-9_.-]+)"/u.exec(message.content);
+            const printed = name?.[1] ?? name?.[2];
+            const available = printed && this.availableExecutionTools().some(tool => tool.name === printed);
+            if (available) this.enabledTools.add(printed);
+            await this.emit("interaction_protocol_repair", { reason: "unexecuted_tool_markup", repairs: ++markupRepairs, tool: printed, available: !!available }, false);
+            if (markupRepairs > (this.options.resolved.config.taskControl?.repeatedFailureThreshold ?? 3)) {
+              protocolHandoff = "The model repeatedly printed a tool call. Nothing was executed by those messages. Work remains open at its last checkpoint.";
+              return undefined;
+            }
+            const guidance = available ? `${printed} is declared. Use its native tool call with the declared parameters.`
+              : `${printed ?? "The requested tool"} is unavailable. Use tools_discover to choose an available alternative or record the missing capability with work_block.`;
+            return `Your message was tool markup. Nothing was executed. ${guidance}`;
+          }
           if (++this.finalAttempts > (this.options.resolved.config.taskControl?.repeatedFailureThreshold ?? 3)) throw new Error("Model repeatedly stopped with unmet criteria; checkpoint retained for inspection");
           return "The goal is still active. Finish and verify the remaining tasks, then call work_complete. Use actual calls to the declared tools; textual tool markup does not execute anything, and undeclared names such as edit_file are unavailable. Use work_status for missing task records and write_file for an authorized file update after reading it. If blocked, record the specific blocker with work_block. Do not report completion without the completion gate.";
         },
@@ -4085,7 +4125,7 @@ export class SessionController {
       await this.checkpoint("Turn ended; remaining criteria are retained");
       const completed = (this.state as WorkState).status === "completed";
       if (completed) await this.store.updateSession(this.sessionId!, { status: "completed" });
-      let content = completed || this.gate.profile === "plan" ? result.finalMessage : `${result.finalMessage}\n\nGoal remains open: required work has not passed the completion gate.`;
+      let content = protocolHandoff ?? (completed || this.gate.profile === "plan" ? result.finalMessage : `${result.finalMessage}\n\nGoal remains open: required work has not passed the completion gate.`);
       const unreconciled = this.unreconciled.size ? unreconciledNote([...this.unreconciled]) : "";
       if (unreconciled && !content.includes(unreconciled)) content += `\n\n${unreconciled}`;
       // interact() validates the final presentation before publishing it.

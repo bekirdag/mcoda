@@ -43,7 +43,11 @@ test('review pages preserve hashes and redact credentials before page boundaries
   assert.equal(first.content + second.content, text.replace(secret, '[redacted]'));
   assert.equal((await readReviewSource(root, 'source.txt', hash, REVIEW_PAGE_CHARS)).content, first.content);
   await assert.rejects(readReviewSourcePage(root, 'source.txt', hash, -1), /Invalid review source offset/);
-  await assert.rejects(readReviewSourcePage(root, 'source.txt', hash, 100_000), /exceeds the file length/);
+  const pastEnd = await readReviewSourcePage(root, 'source.txt', hash, 100_000);
+  assert.equal(pastEnd.unavailable, true);
+  assert.equal(pastEnd.truncated, false);
+  assert.match(pastEnd.content, /past the end/);
+  assert.equal(pastEnd.nextOffset, undefined);
   await fs.writeFile(path.join(root, 'source.txt'), 'changed');
   await assert.rejects(readReviewSourcePage(root, 'source.txt', hash, 8000), /changed before inspection/);
 });

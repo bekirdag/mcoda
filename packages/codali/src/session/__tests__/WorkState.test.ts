@@ -1,11 +1,34 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { activeWorkContext, createWorkState, replaceWorkPlan, updateWorkPlan, claimWorkTask, assertWorkAttempt, recordIntegratedWorkEvidence, recordWorkEvidence, verifyWorkTask, completeWorkGoal, amendWorkGoal, recordDecision, refreshStaleEvidence, releaseWorkTask, reopenVerifiedTask } from "../WorkState.js";
+import { activeWorkContext, assertWholeGoalOrder, createWorkState, replaceWorkPlan, updateWorkPlan, claimWorkTask, assertWorkAttempt, recordIntegratedWorkEvidence, recordWorkEvidence, verifyWorkTask, completeWorkGoal, amendWorkGoal, recordDecision, refreshStaleEvidence, releaseWorkTask, reopenVerifiedTask } from "../WorkState.js";
 import type { EvidenceReceipt, WorkState } from "../WorkTypes.js";
 import { rescopeWorkTask } from "../WorkState.js";
 
 const task = (id: string, dependsOn: string[] = []) => ({ id, title: id, requirementIds: ["R1"], dependsOn, allowedPaths: ["src"] });
 const evidence = (state: WorkState, attempt: string) => recordWorkEvidence(state, "T1", attempt, { id: "E1", taskId: "T1", criterionIds: ["R1"], kind: "tool", ok: true, summary: "Regression check passed", invocationId: "I1", inputHashes: { "src/a.ts": "old" }, at: new Date().toISOString() });
+
+for (const phased of [false, true]) {
+  test(`whole-goal verification cannot be assigned before dependent work (phased=${phased})`, () => {
+    const state = createWorkState("Deliver an exporter with a verified round trip.");
+    state.requirements.push({ id: "export", description: "Write the export file.", required: true },
+      { id: "roundtrip", description: "Prove the file can be restored.", required: true });
+    const phases = phased ? [
+      { id: "build", title: "Build", dependsOn: [], exitRequirementIds: ["export"] },
+      { id: "check", title: "Check", dependsOn: ["build"], exitRequirementIds: ["roundtrip"] },
+    ] : [];
+    const build = { ...task("implement"), phaseId: phased ? "build" : undefined, requirementIds: ["R1", "export"] };
+    const check = { ...task("restore", phased ? [] : ["implement"]), phaseId: phased ? "check" : undefined, requirementIds: ["roundtrip"] };
+    replaceWorkPlan(state, [build, check], phases);
+    const persisted = structuredClone(state);
+    assert.throws(() => assertWholeGoalOrder(persisted), /whole-goal.*final/i);
+    assert.deepEqual(state, persisted);
+    replaceWorkPlan(state, [build, { ...check, requirementIds: ["roundtrip", "R1"] }], phases);
+    assert.throws(() => assertWholeGoalOrder(state), /whole-goal.*final/i);
+    replaceWorkPlan(state, [{ ...build, requirementIds: ["export"] }, { ...check, requirementIds: ["roundtrip", "R1"] }], phases);
+    assert.doesNotThrow(() => assertWholeGoalOrder(state));
+    assert.deepEqual(state.tasks.map(t => t.status), ["ready", "planned"]);
+  });
+}
 
 test("scope recovery retains contracts and history but fences old attempts atomically", () => {
   const state = createWorkState("Implement the original contract");

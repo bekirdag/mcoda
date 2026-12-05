@@ -323,6 +323,46 @@ test("configured execution schemas load progressively without granting write aut
   await assert.rejects(controller.run("Inspect the workspace and implement only after claiming a task."), /cancel/i);
 });
 
+test("execution discovery, enablement and printed-call recovery share session permissions", async t => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "codali-tool-recovery-"));
+  const storage = await fs.mkdtemp(path.join(os.tmpdir(), "codali-tool-recovery-state-"));
+  t.after(async () => { await fs.rm(root, { recursive: true, force: true }); await fs.rm(storage, { recursive: true, force: true }); });
+  const selected = structuredClone(config);
+  selected.taskControl = { initialTools: ["read_file"], maxWritingTasksPerWorktree: 1, maxConcurrentHelpers: 1, helpers: "read-only-or-draft", repeatedFailureThreshold: 2, repairAttemptsBeforeReplan: 2, checkpointOn: [], reviewPolicy: "risk-and-evidence" };
+  let step = 0;
+  const provider: Provider = { name: "fixture", supportsToolCalls: true, generate: async request => {
+    const previous = request.messages.at(-1)!.content;
+    assert.ok(!request.tools?.some(tool => tool.name === "browser_session"));
+    switch (step++) {
+      case 0: return call("tools_discover", {});
+      case 1:
+        assert.doesNotMatch(previous, /"name":"browser_session"/);
+        return call("tools_enable", { names: ["calculate", "browser_session"] });
+      case 2:
+        assert.match(previous, /tool_permission_denied.*browser_session/);
+        assert.ok(!request.tools?.some(tool => tool.name === "calculate"));
+        return reply("<tool_call><function=calculate><parameter=expression>1+1</parameter></function></tool_call>");
+      case 3:
+        assert.match(previous, /nothing was executed/i);
+        assert.ok(request.tools?.some(tool => tool.name === "calculate"));
+        return call("calculate", { expression: "6*7" });
+      case 4:
+        assert.match(previous, /42/);
+        return reply("<tool_call><function=browser_session></function></tool_call>");
+      case 5:
+      case 6:
+        assert.match(previous, /browser_session.*unavailable/i);
+        return reply("<tool_call><function=browser_session></function></tool_call>");
+      default: throw new Error("Unexpected additional model call");
+    }
+  } };
+  const controller = new SessionController({ workspaceRoot: root, storageRoot: storage, resolved: { config: selected, hash: orchestrationHash(selected), source: "test" }, provider, docdex: false, permissions: "workspace" });
+  const result = await controller.run("Prepare a report using the available tools.");
+  assert.equal(result.completed, false);
+  assert.match(result.content, /nothing was executed/i);
+  assert.doesNotMatch(result.content, /<tool_call>/);
+});
+
 test("claimed directory bootstrap enables narrow shell mounts without widening task scope", async t => {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "codali-bootstrap-"));
   const storage = await fs.mkdtemp(path.join(os.tmpdir(), "codali-bootstrap-state-"));
@@ -1212,13 +1252,19 @@ test("later findings reopen verified work and fence dependent tool attempts with
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "codali-reopen-"));
   const storage = await fs.mkdtemp(path.join(os.tmpdir(), "codali-reopen-state-"));
   t.after(async () => { await fs.rm(root, { recursive: true, force: true }); await fs.rm(storage, { recursive: true, force: true }); });
-  let step = 0; let firstAttempt = ""; let repairAttempt = ""; let oldDependent = "";
+  let step = -1; let firstAttempt = ""; let repairAttempt = ""; let oldDependent = "";
   const provider: Provider = { name: "fixture", supportsToolCalls: true, generate: async request => {
       const contract = contractReviewFixture(request); if (contract) return contract;
     if (!request.tools?.length && request.messages[0]?.content.startsWith("Review this task")) return reply(approvedReview(request));
     const previous = () => [...request.messages].reverse().find(message => message.role === "tool")!.content;
     switch (step++) {
-      case 0: return call("work_refine", { requirements: [{ id: "R2", description: "Explain the arithmetic" }], constraints: [], nonGoals: [],
+      case -1: return call("work_refine", { requirements: [{ id: "wrong-scope", description: "Intermediate arithmetic" }], constraints: [], nonGoals: [],
+        tasks: [{ id: "T1", title: "Calculate", requirementIds: ["R1", "wrong-scope"], dependsOn: [], allowedPaths: [] },
+          { id: "T2", title: "Check answer", requirementIds: ["wrong-scope"], dependsOn: ["T1"], allowedPaths: [] }] });
+      case 0:
+        assert.match(previous(), /whole-goal criterion R1 on prerequisite T1/i);
+        assert.equal(controller.state?.requirements.length, 1, "rejected refinement left the original requirements intact");
+        return call("work_refine", { requirements: [{ id: "R2", description: "Explain the arithmetic" }], constraints: [], nonGoals: [],
         tasks: [{ id: "T1", title: "Calculate", requirementIds: ["R2"], dependsOn: [], allowedPaths: [] }, { id: "T2", title: "Check answer", requirementIds: ["R1"], dependsOn: ["T1"], allowedPaths: [] }] });
       case 1: return call("work_claim", { taskId: "T1" });
       case 2: firstAttempt = JSON.parse(previous()).attemptId; return call("work_verify", { taskId: "T1", attemptId: firstAttempt, invocationIds: [], summary: "Two plus two equals four." });

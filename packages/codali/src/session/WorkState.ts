@@ -89,6 +89,17 @@ export const refreshReadyTasks = (state: WorkState): void => {
   }
 };
 
+/** Validate the execution plan at admission and when resuming old sessions.
+ * Storage validation remains compatible with plans that predate this guard. */
+export function assertWholeGoalOrder(state: WorkState): void {
+  const root = state.requirements.find(r => r.description === state.originalObjective);
+  if (!root) return;
+  const unfinished = state.tasks.filter(task => !["verified", "cancelled", "superseded"].includes(task.status));
+  const prerequisites = new Set(unfinished.flatMap(task => taskDependencies(state, task)));
+  const early = unfinished.find(task => prerequisites.has(task.id) && task.requirementIds.includes(root.id));
+  if (early) throw new Error(`Whole-goal criterion ${root.id} on prerequisite ${early.id} would require a final review before dependent work can run. Put ${root.id} only on final integration, give prerequisites their own scoped criteria, or combine implementation and verification in one task. Release an active attempt with work_release before revising the plan.`);
+}
+
 export const replaceWorkPlan = (state: WorkState, tasks: Array<Pick<WorkTask, "id" | "title" | "requirementIds" | "dependsOn" | "allowedPaths" | "phaseId">>, phases = state.phases ?? [], reason = "Task plan refined"): void => {
   assert(!state.tasks.some(t => ["running", "review_pending"].includes(t.status)), "Finish the current attempt or call work_release with its taskId and attemptId before replacing the plan");
   const existing = new Map(state.tasks.map(t => [t.id, t]));
