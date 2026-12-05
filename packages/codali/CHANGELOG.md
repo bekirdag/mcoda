@@ -4,6 +4,8 @@
 
 ## 0.1.135-codali.49
 
+- The web app journey driver connects to Chrome over a private debugging pipe on Node 20 and 22 and cleans up the browser when startup fails.
+
 - Tool discovery and enablement follow session permissions. When a model prints a tool call as text, the session explains how to retry through a declared tool and preserves its checkpoint if retries run out.
 - Work planning detects dependencies that would require the whole goal to pass review before a later task can supply its evidence. Existing sessions receive guidance for repairing these plans.
 - Verification can recover when a reviewer asks for a page beyond the end of a saved source file.

@@ -1,7 +1,10 @@
-import test from "node:test";
+import test, { type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { createServer, type Server } from "node:http";
+import { mkdtemp, readdir, rm } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
 import type { AddressInfo } from "node:net";
 
 // The built-in webapp-testing driver, exercised against small apps written for
@@ -66,13 +69,14 @@ fetch('/api/session').then(r => r.ok ? r.json() : null).then(s => { if (s) signe
   });
 };
 
-const listen = async (server: Server) => {
+const listen = async (server: Server, t: TestContext) => {
+  t.after(() => { server.close(); server.closeAllConnections(); });
   await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
   return `http://127.0.0.1:${(server.address() as AddressInfo).port}/`;
 };
 
-const journey = async (restoreToken: boolean) => {
-  const server = readingList(restoreToken); const url = await listen(server);
+const journey = async (restoreToken: boolean, t: TestContext) => {
+  const server = readingList(restoreToken); const url = await listen(server, t);
   const driver = await import(driverUrl) as Driver;
   const page = await driver.launch({ chrome });
   const log: string[] = [];
@@ -88,22 +92,37 @@ const journey = async (restoreToken: boolean) => {
     });
     log.push("second");
   } catch (error) { log.push(String(error instanceof Error ? error.message : error)); }
-  finally { await page.close(); server.close(); }
+  finally { await page.close(); }
   return log;
 };
 
-test("a reload-then-act step fails on the refused mutation when the session restore drops the client's token", { skip, timeout: 60_000 }, async () => {
-  const log = await journey(false);
+test("a browser that exits during launch rejects promptly and removes its private profile", async t => {
+  const scratch = await mkdtemp(path.join(os.tmpdir(), "codali-launch-failure-"));
+  t.after(() => rm(scratch, { recursive: true, force: true }));
+  const code = `
+    import assert from 'node:assert/strict';
+    import { launch } from ${JSON.stringify(driverUrl)};
+    await assert.rejects(launch({ chrome: process.execPath }), /Chrome debugging pipe closed|EPIPE|ECONNRESET/);
+  `;
+  const result = spawnSync(process.execPath, ["--input-type=module", "-e", code], {
+    timeout: 10000, encoding: "utf8", env: { ...process.env, TMPDIR: scratch, TEMP: scratch, TMP: scratch },
+  });
+  assert.equal(result.status, 0, result.error?.message ?? result.stderr);
+  assert.deepEqual((await readdir(scratch)).filter(name => name.startsWith("journey-")), []);
+});
+
+test("a reload-then-act step fails on the refused mutation when the session restore drops the client's token", { skip, timeout: 60_000 }, async t => {
+  const log = await journey(false, t);
   assert.equal(log[0], "first");
   assert.equal(log.length, 2, "the post-reload step must fail");
   assert.match(log[1], /POST http:\/\/127\.0\.0\.1:\d+\/api\/books returned 403/);
 });
 
-test("the same journey passes when the session restore returns everything the client needs", { skip, timeout: 60_000 }, async () => {
-  assert.deepEqual(await journey(true), ["first", "second"]);
+test("the same journey passes when the session restore returns everything the client needs", { skip, timeout: 60_000 }, async t => {
+  assert.deepEqual(await journey(true, t), ["first", "second"]);
 });
 
-test("a step fails on console errors and uncaught exceptions; an expected refusal can be allowed", { skip, timeout: 60_000 }, async () => {
+test("a step fails on console errors and uncaught exceptions; an expected refusal can be allowed", { skip, timeout: 60_000 }, async t => {
   const server = createServer((req, res) => {
     if (req.url === "/denied") { res.writeHead(403); res.end(); return; }
     res.writeHead(200, { "content-type": "text/html" });
@@ -111,7 +130,7 @@ test("a step fails on console errors and uncaught exceptions; an expected refusa
 <button id="throw" onclick="setTimeout(() => { throw new Error('render crashed') })">t</button>
 <button id="deny" onclick="fetch('/denied')">d</button>`);
   });
-  const url = await listen(server);
+  const url = await listen(server, t);
   const page = await (await import(driverUrl) as Driver).launch({ chrome });
   try {
     await page.goto(url);
@@ -121,10 +140,10 @@ test("a step fails on console errors and uncaught exceptions; an expected refusa
     await page.step("expected refusal", () => page.click("#deny"), { allow: [403] });
     await page.step("expected refusal by pattern", () => page.click("#deny"), { allow: [/^403 GET \S+\/denied$/] });
     await assert.rejects(page.step("other pattern", () => page.click("#deny"), { allow: [/\/elsewhere$/] }), /returned 403/);
-  } finally { await page.close(); server.close(); }
+  } finally { await page.close(); }
 });
 
-test("form controls without an accessible name are listed and fail a step", { skip, timeout: 60_000 }, async () => {
+test("form controls without an accessible name are listed and fail a step", { skip, timeout: 60_000 }, async t => {
   const server = createServer((_req, res) => {
     res.writeHead(200, { "content-type": "text/html" });
     // A loan form: two named controls, a hidden field, and a branch select the
@@ -137,14 +156,14 @@ test("form controls without an accessible name are listed and fail a step", { sk
 <span>Branch</span><div id="slot"></div></form>
 <script>setTimeout(() => { const s = document.createElement('select'); s.id = 'branch'; s.innerHTML = '<option>North</option>'; document.getElementById('slot').append(s); }, 50);</script>`);
   });
-  const url = await listen(server);
+  const url = await listen(server, t);
   const page = await (await import(driverUrl) as Driver).launch({ chrome });
   try {
     await page.goto(url);
     await new Promise(resolve => setTimeout(resolve, 200));
     assert.deepEqual(await page.unlabelledControls(), ["select#branch"]);
     await assert.rejects(page.step("loan form", async () => undefined), /form controls without a label: select#branch/);
-  } finally { await page.close(); server.close(); }
+  } finally { await page.close(); }
 });
 
 // A greenhouse-sensor dashboard (written for this test): a hash router, a
@@ -161,8 +180,8 @@ fetch('/api/me').then(r => { if (r.status === 401) console.error('not signed in'
 </script>`);
 });
 
-test("a hash-route goto resolves without a load event", { skip, timeout: 60_000 }, async () => {
-  const server = greenhouse(); const url = await listen(server);
+test("a hash-route goto resolves without a load event", { skip, timeout: 60_000 }, async t => {
+  const server = greenhouse(); const url = await listen(server, t);
   const page = await (await import(driverUrl) as Driver).launch({ chrome });
   try {
     await page.goto(url);
@@ -170,11 +189,11 @@ test("a hash-route goto resolves without a load event", { skip, timeout: 60_000 
     await page.goto(`${url}#/settings`);
     assert.ok(Date.now() - started < 5000, "a same-document navigation must not wait for a load event");
     await page.waitForText("Sensor settings");
-  } finally { await page.close(); server.close(); }
+  } finally { await page.close(); }
 });
 
-test("an unreachable remote asset is reported but does not fail a step; allow covers console entries", { skip, timeout: 60_000 }, async () => {
-  const server = greenhouse(); const url = await listen(server);
+test("an unreachable remote asset is reported but does not fail a step; allow covers console entries", { skip, timeout: 60_000 }, async t => {
+  const server = greenhouse(); const url = await listen(server, t);
   const page = await (await import(driverUrl) as Driver).launch({ chrome });
   try {
     await assert.rejects(page.step("401 allowed, its console error not", () => page.goto(url), { allow: [/^401 GET \S+\/api\/me$/] }),
@@ -182,16 +201,16 @@ test("an unreachable remote asset is reported but does not fail a step; allow co
     await page.step("signed-out overview", async () => { await page.goto(url); await page.waitForText("Sensor overview"); },
       { allow: [/^401 GET \S+\/api\/me$/, /^console not signed in$/] });
     assert.ok(page.problems().some(problem => problem.kind === "external"), "the unreachable stylesheet is still reported");
-  } finally { await page.close(); server.close(); }
+  } finally { await page.close(); }
 });
 
 // The same dashboard talking to its own backends by a compose service name and
 // by 0.0.0.0: those are the app, so their failures fail the step.
-test("failures of the app's own backends on service names and unspecified addresses fail a step", { skip, timeout: 60_000 }, async () => {
-  const closed = createServer(); const closedUrl = await listen(closed); closed.close();
+test("failures of the app's own backends on service names and unspecified addresses fail a step", { skip, timeout: 60_000 }, async t => {
+  const closed = createServer(); const closedUrl = await listen(closed, t); closed.close();
   const port = new URL(closedUrl).port;
   const server = createServer((_req, res) => { res.writeHead(200, { "content-type": "text/html" }); res.end("<!doctype html><p>ready</p>"); });
-  const url = await listen(server);
+  const url = await listen(server, t);
   const page = await (await import(driverUrl) as Driver).launch({ chrome });
   try {
     await page.goto(url);
@@ -199,5 +218,5 @@ test("failures of the app's own backends on service names and unspecified addres
       /GET http:\/\/sensors:3000\/readings failed/);
     await assert.rejects(page.step("sensor service on 0.0.0.0", async () => { await page.evaluate(`fetch('http://0.0.0.0:${port}/readings').catch(() => {})`); await new Promise(r => setTimeout(r, 500)); }),
       /0\.0\.0\.0.*failed/);
-  } finally { await page.close(); server.close(); }
+  } finally { await page.close(); }
 });

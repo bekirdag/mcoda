@@ -1,5 +1,5 @@
 // journey-driver.mjs: drive headless Chrome over its debugging protocol.
-// No dependencies; Node 22 or newer. Copy it into the project's test folder.
+// No dependencies; Node 20 or newer. Copy it into the project's test folder.
 // It records every console error, uncaught exception, HTTP 4xx/5xx response
 // and failed request; page.step() fails a step that produced one, or that
 // leaves a visible form control without an accessible name.
@@ -16,18 +16,20 @@
 // Usage (one run_shell call; every role gets a reload-then-act step):
 //   import { launch, startServer } from './journey-driver.mjs';
 //   const server = await startServer('node', ['server/index.js'], { url: 'http://127.0.0.1:3000/health', env: { PORT: '3000' } });
-//   const page = await launch(); let failed = false;
+//   let page, failed = false;
 //   const step = (name, run, options) => page.step(name, run, options).catch(() => { failed = true; });
 //   try {
+//     page = await launch();
 //     await step('admin signs in', async () => { await page.goto('http://127.0.0.1:3000/');
 //       await page.type('#email', 'a@example.test'); await page.click('button[type=submit]'); await page.waitForText('Dashboard');
 //     }, { allow: [/^401 GET \S+\/api\/me$/] });
 //     await step('after a reload, admin creates a project', async () => { await page.reload();
 //       await page.type('#name', 'Apollo'); await page.click('#create'); await page.reload(); await page.waitForText('Apollo'); });
-//   } finally { await page.close(); server.kill(); }
+//   } finally { try { await page?.close(); } finally { server.kill(); } }
 //   process.exit(failed ? 1 : 0);
 import { spawn } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { mkdtempSync } from 'node:fs';
+import { rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -36,40 +38,26 @@ export const sleep = ms => new Promise(r => setTimeout(r, ms));
 /** Start the app and wait until `url` answers. Kill the returned process when done. */
 export async function startServer(command, args, { url, env = {}, ms = 20000 } = {}) {
   const proc = spawn(command, args, { stdio: 'inherit', env: { ...process.env, ...env } });
-  for (const end = Date.now() + ms; ;) {
-    try { await fetch(url); return proc; } catch {}
-    if (proc.exitCode !== null) throw new Error('Server exited before it answered');
-    if (Date.now() > end) { proc.kill(); throw new Error(`Server not reachable at ${url}`); }
-    await sleep(100);
-  }
+  let spawnError;
+  proc.once('error', err => { spawnError = err; });
+  const deadline = Date.now() + ms;
+  try {
+    while (Date.now() < deadline) {
+      if (spawnError) throw spawnError;
+      if (proc.exitCode !== null || proc.signalCode) throw new Error('Server exited before it answered');
+      try {
+        const response = await fetch(url, { signal: AbortSignal.timeout(Math.max(1, deadline - Date.now())) });
+        await response.body?.cancel();
+        return proc;
+      } catch {}
+      await sleep(100);
+    }
+    throw new Error(`Server not reachable at ${url}`);
+  } catch (err) { proc.kill(); throw err; }
 }
 
 /** Launch Chrome and return page controls. Every wait fails with a clear message. */
 export async function launch({ chrome = process.env.CHROME_BIN } = {}) {
-  const dir = mkdtempSync(join(process.env.TMPDIR || tmpdir(), 'journey-'));
-  // Port 0: Chrome picks a free port and writes it to DevToolsActivePort, so
-  // two journeys on one machine never attach to each other's browser.
-  const flags = ['--headless=new', '--no-sandbox', '--disable-gpu', '--no-first-run',
-    '--remote-debugging-port=0', `--user-data-dir=${dir}`, 'about:blank'];
-  let proc;
-  for (const bin of [chrome, 'google-chrome', 'chromium', 'chromium-browser'].filter(Boolean)) {
-    const candidate = spawn(bin, flags, { stdio: 'ignore' });
-    if (await new Promise(r => { candidate.once('error', () => r(false)); setTimeout(() => r(true), 300); })) { proc = candidate; break; }
-  }
-  if (!proc) throw new Error('No Chrome or Chromium executable found');
-  let target;
-  for (let i = 0; i < 150 && !target; i++) {
-    try {
-      const port = Number(readFileSync(join(dir, 'DevToolsActivePort'), 'utf8').split('\n')[0]);
-      target = (await (await fetch(`http://127.0.0.1:${port}/json`)).json()).find(t => t.type === 'page');
-    } catch {}
-    if (!target) await sleep(100);
-  }
-  if (!target) { proc.kill(); throw new Error('Chrome did not open its debugging port'); }
-  const ws = new WebSocket(target.webSocketDebuggerUrl);
-  await new Promise((res, rej) => { ws.onopen = res; ws.onerror = () => rej(new Error('Debugging socket failed')); });
-  let id = 0;
-  const pending = new Map();
   const problems = [], methods = new Map(), loads = [];
   const appOrigins = new Set();
   const originOf = url => { try { return new URL(url).origin; } catch { return undefined; } };
@@ -94,13 +82,70 @@ export async function launch({ chrome = process.env.CHROME_BIN } = {}) {
       record({ kind: 'console', text: p.args.map(a => a.value ?? a.description ?? '').join(' ') }); },
     'Runtime.exceptionThrown': p => record({ kind: 'exception', text: p.exceptionDetails.exception?.description || p.exceptionDetails.text }),
   };
-  ws.onmessage = e => {
-    const m = JSON.parse(e.data), p = pending.get(m.id);
-    if (m.method) events[m.method]?.(m.params);
-    if (p) { pending.delete(m.id); m.error ? p.rej(new Error(m.error.message)) : p.res(m.result); }
+  // Chrome reads NUL-delimited CDP messages on fd 3 and replies on fd 4.
+  // The inherited pipes belong to this child alone and work on Node 20 and 22.
+  const dir = mkdtempSync(join(process.env.TMPDIR || tmpdir(), 'journey-'));
+  const flags = ['--headless=new', '--no-sandbox', '--disable-gpu', '--no-first-run',
+    '--remote-debugging-pipe', `--user-data-dir=${dir}`, 'about:blank'];
+  let proc, exited, sessionId, connectionError;
+  const pending = new Map();
+  let id = 0;
+  const fail = error => {
+    connectionError = error;
+    for (const request of pending.values()) request.reject(error);
+    pending.clear();
   };
-  const cdp = (method, params = {}) => new Promise((res, rej) => { pending.set(++id, { res, rej }); ws.send(JSON.stringify({ id, method, params })); });
-  await cdp('Page.enable'); await cdp('Runtime.enable'); await cdp('Network.enable');
+  const close = async () => {
+    try {
+      if (proc && proc.exitCode === null && !proc.signalCode) {
+        if (connectionError) proc.kill();
+        else proc.stdio[3].end(JSON.stringify({ id: ++id, method: 'Browser.close' }) + '\0');
+        const timer = setTimeout(() => proc.kill('SIGKILL'), 3000);
+        try { await exited; } finally { clearTimeout(timer); }
+      }
+    } finally { await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }); }
+  };
+  const cdp = (method, params = {}) => new Promise((resolve, reject) => {
+    if (connectionError) { reject(connectionError); return; }
+    const requestId = ++id;
+    const timer = setTimeout(() => { pending.delete(requestId); reject(new Error(`No response to ${method}`)); }, 15000);
+    pending.set(requestId, {
+      resolve: value => { clearTimeout(timer); resolve(value); },
+      reject: error => { clearTimeout(timer); reject(error); },
+    });
+    proc.stdio[3].write(JSON.stringify({ id: requestId, method, params, sessionId }) + '\0');
+  });
+  try {
+    for (const bin of [chrome, 'google-chrome', 'chromium', 'chromium-browser'].filter(Boolean)) {
+      const candidate = spawn(bin, flags, { stdio: ['ignore', 'ignore', 'ignore', 'pipe', 'pipe'],
+        env: { ...process.env, TMPDIR: dir, TMP: dir, TEMP: dir } });
+      if (await new Promise(resolve => {
+        candidate.once('error', () => resolve(false));
+        candidate.once('spawn', () => resolve(true));
+      })) { proc = candidate; break; }
+    }
+    if (!proc) throw new Error('No Chrome or Chromium executable found');
+    exited = new Promise(resolve => proc.once('exit', resolve));
+    proc.stdio[3].on('error', fail);
+    proc.stdio[4].on('error', fail).once('end', () => fail(new Error('Chrome debugging pipe closed')));
+    let partial = '';
+    proc.stdio[4].setEncoding('utf8').on('data', chunk => {
+      const frames = (partial + chunk).split('\0');
+      partial = frames.pop();
+      for (const frame of frames) {
+        const msg = JSON.parse(frame);
+        const request = pending.get(msg.id);
+        if (request) {
+          pending.delete(msg.id);
+          if (msg.error) request.reject(new Error(msg.error.message)); else request.resolve(msg.result);
+        } else if (sessionId && msg.sessionId === sessionId) events[msg.method]?.(msg.params);
+      }
+    });
+    const { targetInfos } = await cdp('Target.getTargets');
+    const target = targetInfos.find(t => t.type === 'page') ?? await cdp('Target.createTarget', { url: 'about:blank' });
+    ({ sessionId } = await cdp('Target.attachToTarget', { targetId: target.targetId, flatten: true }));
+    await cdp('Page.enable'); await cdp('Runtime.enable'); await cdp('Network.enable');
+  } catch (err) { await close(); throw err; }
   // Resolves on the next load event, so a reload never sees the old page as loaded.
   const load = async (what, start) => {
     let timer;
@@ -181,6 +226,6 @@ export async function launch({ chrome = process.env.CHROME_BIN } = {}) {
     },
     text: (s = 'body') => evaluate(`${q(s)}?.innerText ?? ''`),
     screenshot: async () => Buffer.from((await cdp('Page.captureScreenshot', { format: 'png' })).data, 'base64'),
-    close: async () => { try { ws.close(); } catch {} proc.kill(); await sleep(150); rmSync(dir, { recursive: true, force: true }); },
+    close,
   };
 }
