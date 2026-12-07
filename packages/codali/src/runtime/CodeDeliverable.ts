@@ -12,7 +12,7 @@ import { noteInsideCodeBlock } from "./InteractionContract.js";
  * makes "write the deliverable first, test after" safe for every turn kind. */
 export type CodeLanguage = "python" | "javascript" | "typescript";
 export interface HeldCode {
-  origin: "verify_tests" | "run_code";
+  origin: "verify_tests" | "run_code" | "failed_inline_check";
   files: Array<{ path?: string; language?: CodeLanguage; content: string }>;
   /** verify_tests only: the run's own counts. */
   passedTests?: number;
@@ -106,6 +106,27 @@ export function moduleBlocks(text: string): Array<{ language: CodeLanguage; code
 export const definesCode = (source: string, language: "python" | "javascript"): boolean =>
   chunks(source, language).chunks.some(chunk => chunk.kind === "function");
 
+/** Preserve an unverified module draft only when Python reached a top-level
+ * self-check after defining a function named in the request. Retain the exact
+ * declaration prefix, without the inline test driver that fails on import. */
+export function draftBeforeFailedCheck(source: string, stderr: string, request: string): HeldCode | undefined {
+  if (!/^AssertionError(?:$|:)/.test(stderr.trimEnd().split("\n").at(-1) ?? "")) return;
+  const frame = [...stderr.matchAll(/^\s*File "([^"]+)", line (\d+), in ([^\n]+)$/gm)].at(-1);
+  if (!frame || frame[1] !== "main.py" || frame[3].trim() !== "<module>") return;
+  const parsed = chunks(source, "python");
+  const failedLine = Number(frame[2]) - 1;
+  const check = parsed.chunks.find(chunk => chunk.kind === "statement");
+  if (!check || check.start > failedLine || !/^assert\b/.test(parsed.lines[check.start]) || !/^assert\b/.test(parsed.lines[failedLine] ?? "")) return;
+  const requested = new Set([...request.matchAll(/\b([A-Za-z_]\w*)\s*\(/g)].map(match => match[1]));
+  if (!parsed.chunks.some(chunk => chunk.start < check.start && chunk.kind === "function" && chunk.names.some(name => requested.has(name)))) return;
+  const content = parsed.lines.slice(0, check.start).join("\n").trimEnd();
+  const used = new Set(content.match(/[A-Za-z_]\w*/g));
+  const missingDefinition = parsed.chunks.some(chunk => chunk.start > check.start && chunk.kind === "function" &&
+    chunk.names.some(name => requested.has(name) || used.has(name)));
+  if (missingDefinition) return;
+  return { origin: "failed_inline_check", files: [{ language: "python", content }] };
+}
+
 /** The source files of a test run (everything that is not a test file). */
 export function testRunSources(run: TestRun): Array<{ path: string; content: string }> {
   const runner = run.runner === "python" || run.runner === "node" ? run.runner : undefined;
@@ -118,6 +139,8 @@ export function testRunSources(run: TestRun): Array<{ path: string; content: str
  * Ties go to the later run. */
 export function betterHeld(next: HeldCode, held: HeldCode | undefined, request = ""): boolean {
   if (!held) return true;
+  if (held.origin === "failed_inline_check") return true;
+  if (next.origin === "failed_inline_check") return false;
   if (next.origin !== held.origin) return next.origin === "verify_tests";
   if (next.origin === "run_code") {
     // A later timing or diagnostic program can run successfully while omitting
@@ -139,7 +162,9 @@ export function betterHeld(next: HeldCode, held: HeldCode | undefined, request =
 export function heldCodeAnswer(held: HeldCode, reason: string, codeOnly = false): string {
   const what = held.origin === "verify_tests"
     ? `the version of the code that passed the most of this session's tests, unchanged; ${held.total ? `it passed ${held.passedTests ?? 0} of ${held.total}${(held.passedTests ?? 0) < held.total ? " (the tests were written in this session and were not checked against the request)" : ""}` : "its test run reported no counts"}`
-    : "a program that ran to completion in this session and may contain only a partial implementation";
+    : held.origin === "failed_inline_check"
+      ? "an unverified draft of the module. A sandbox assertion failed after these definitions. The inline self-checks are omitted"
+      : "a program that ran to completion in this session and may contain only a partial implementation";
   const blocks = held.files.map(file => `${held.files.length > 1 && file.path ? `${file.path}:\n` : ""}\`\`\`${file.language ?? ""}\n${file.content.replace(/\r\n/g, "\n").replace(/\n+$/, "")}\n\`\`\``);
   const notice = `I could not finish writing the answer: ${reason}. Below is ${what}.`;
   if (codeOnly && blocks.length === 1) {

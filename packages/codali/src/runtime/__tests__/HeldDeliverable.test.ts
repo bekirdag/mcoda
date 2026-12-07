@@ -8,6 +8,7 @@ import { orchestrationHash, type OrchestrationConfig } from "../../config/Orches
 import type { Provider, ProviderResponse } from "../../providers/ProviderTypes.js";
 import { executorStatus } from "../../tools/shell/IsolatedExecutor.js";
 import { ModelServiceError } from "../../providers/ModelServiceError.js";
+import { betterHeld, draftBeforeFailedCheck } from "../CodeDeliverable.js";
 
 // Cycle 8 WP-E: code delivery at the deadline and a tested final. Every task
 // here is a fresh variant written for these tests, not a benchmark task.
@@ -172,6 +173,39 @@ test("a code-only fallback preserves its incomplete-delivery notice inside the b
   const answer = await controller.interact("Implement encode(x) and decode(x) in Python. Return exactly one fenced python code block, no prose.");
   assert.ok(ranCode(events));
   assert.match(answer.content, /^```python\n[\s\S]*# Incomplete delivery: [^\n]*partial implementation[^\n]*\n```$/);
+});
+
+test("a final-call timeout delivers an unverified module after its inline check failed", async t => {
+  if (!executorStatus().available) { t.skip("OS isolation unavailable"); return; }
+  const config = structuredClone(base);
+  config.interaction = { strategy: "adaptive", toolExposure: "native", toolSelection: "progressive", maxModelCalls: 3, maxTotalTokens: 64000, timeoutMs: 20_000 };
+  const implementation = "def area(w, h):\n    return w * h\n";
+  let calls = 0;
+  const { controller, events } = await fixture(t, { name: "fixture", supportsToolCalls: true, generate: async request => {
+    if (++calls === 1) return discover("run python program sandbox run_code");
+    if (calls === 2) return runCode(implementation + "\nassert area(2, 3) == 7");
+    return hang(request.signal);
+  } }, config);
+  const answer = await controller.interact("Write area(w, h) in Python. Return exactly one fenced python code block, no prose.");
+  assert.ok(answer.content.includes(implementation));
+  assert.match(answer.content, /# Incomplete delivery: [^\n]*unverified draft[^\n]*assertion failed/);
+  assert.doesNotMatch(answer.content, /assert area/);
+  assert.equal(events.find(event => event.type === "held_deliverable_delivered")?.data.origin, "failed_inline_check");
+});
+
+test("failed inline checks cannot displace successful code or hide a dependency or implementation failure", () => {
+  const prompt = "Write area(w, h) in Python.";
+  const source = "def area(w, h): return w * h\nassert area(2, 3) == 7";
+  const error = '  File "main.py", line 2, in <module>\nAssertionError';
+  const draft = draftBeforeFailedCheck(source, error, prompt)!;
+  assert.ok(draft);
+  const passed = { ...draft, origin: "run_code" as const };
+  assert.equal(betterHeld(draft, passed, prompt), false);
+  assert.equal(betterHeld(passed, draft, prompt), true);
+  assert.equal(draftBeforeFailedCheck(source, error.replace("<module>", "area"), prompt), undefined);
+  assert.equal(draftBeforeFailedCheck(source, error.replace("AssertionError", "NameError"), prompt), undefined);
+  assert.equal(draftBeforeFailedCheck(source, error, "Write perimeter(w, h) in Python."), undefined);
+  assert.equal(draftBeforeFailedCheck(source.replace("w * h", "product(w, h)") + "\ndef product(w, h): return w * h", error, prompt), undefined);
 });
 
 test("an ordered numeric trace gets the execution tool early and keeps its draft when only arithmetic ran", async t => {

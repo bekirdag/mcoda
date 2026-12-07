@@ -8,7 +8,7 @@ import { pathToFileURL } from "node:url";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { answerTestBundle, finalCodeRerun, unmatchedExecutedCode, type ExecutedAnswerCode, type TestRun } from "./AnswerVerification.js";
-import { betterHeld, definesCode, firstDifference, heldCodeAnswer, languageOfPath, moduleBlocks, programRerun, requestAsksForCode, testRunNote, testRunSources, type ExecutedProgram, type HeldCode, type TestRunCounts } from "./CodeDeliverable.js";
+import { betterHeld, definesCode, draftBeforeFailedCheck, firstDifference, heldCodeAnswer, languageOfPath, moduleBlocks, programRerun, requestAsksForCode, testRunNote, testRunSources, type ExecutedProgram, type HeldCode, type TestRunCounts } from "./CodeDeliverable.js";
 import { evidenceOutsideTranscript, evidenceReport, openResearchPoints, postDraftFindings, researchPacket, sameSearch, selectResearchEvidence, type ResearchPacket } from "./ResearchEvidence.js";
 import { coverageNote, ledgerGuidance, openItems, readPageKeys, requestedItems, researchLedger, unreadCitations, type ResearchAttempt } from "./ResearchEvidence.js";
 import { retainRootCoverage } from "./PlanCoverage.js";
@@ -2636,7 +2636,7 @@ export class SessionController {
     const traceExecution = !codeDeliverable && requestNeedsTraceExecution(prompt) && permitted("run_code") && registry.list().some(tool => tool.name === "run_code");
     const executionGuidance = traceExecution
       ? "\nFor ordered operations, execute the sequence in run_code, update the state at each event, and print every requested result by name. Check a state invariant before delivery."
-      : codeDeliverable ? "\nWhen using a sandbox to verify a code answer, send the complete implementation of the requested public functions in the first run. Keep timing probes and examples separate from the deliverable." : "";
+      : codeDeliverable ? "\nWhen using a sandbox to verify a code answer, send the complete implementation of the requested public functions in the first run. Use separate source and test files with verify_tests when available. Keep timing probes and examples separate from the deliverable." : "";
     if (traceExecution) exposed.add("run_code");
     const select = async (query: string, count: number, includeExecution = false) => {
       const catalog = includeExecution ? [...new Map([...this.registry.list(), ...registry.list()].map(tool => [tool.name, tool])).values()] : registry.list();
@@ -2724,8 +2724,15 @@ export class SessionController {
       }
       if (name === "run_code") {
         const { language, source, timeoutSeconds } = args as { language?: unknown; source?: unknown; timeoutSeconds?: unknown };
-        const data = result.data as { exitCode?: unknown; timedOut?: unknown; stdout?: unknown } | undefined;
-        if ((language !== "python" && language !== "javascript") || typeof source !== "string" || data?.exitCode !== 0 || data.timedOut === true) return;
+        const data = result.data as { exitCode?: unknown; timedOut?: unknown; stdout?: unknown; stderr?: unknown } | undefined;
+        if ((language !== "python" && language !== "javascript") || typeof source !== "string" || !data || data.timedOut === true) return;
+        if (data.exitCode !== 0) {
+          if (codeDeliverable && language === "python" && data.exitCode === 1 && typeof data.stderr === "string") {
+            const draft = draftBeforeFailedCheck(source, data.stderr, prompt);
+            if (draft && betterHeld(draft, heldCode, prompt)) heldCode = draft;
+          }
+          return;
+        }
         executedPrograms.push({ language, source, stdout: typeof data.stdout === "string" ? data.stdout : "", ...(typeof timeoutSeconds === "number" ? { timeoutSeconds } : {}) });
         if (executedPrograms.length > 12) executedPrograms.shift();
         if (!codeDeliverable) return;
