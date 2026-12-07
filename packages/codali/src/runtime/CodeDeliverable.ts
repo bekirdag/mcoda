@@ -1,8 +1,9 @@
 import { isTestFile } from "../tools/verification/VitestTool.js";
 import type { TestRun } from "./AnswerVerification.js";
+import { noteInsideCodeBlock } from "./InteractionContract.js";
 
 /** The deliverable of a code or answer turn as the runtime holds it between
- * model requests: the last version of the code that actually ran.
+ * model requests: an executed version chosen for delivery if time runs out.
  *
  * Cycle 8 (rerun-1, case 23): a module that the grader scored 100 was sent to
  * verify_tests three times; the final request then hung until the workflow
@@ -113,22 +114,39 @@ export function testRunSources(run: TestRun): Array<{ path: string; content: str
 
 /** Whether a newly executed version should replace the held one. A verify_tests
  * run outranks a bare program run; among test runs the one with more passing
- * tests is kept, and the later one wins a tie (it is the model's latest intent). */
-export function betterHeld(next: HeldCode, held: HeldCode | undefined): boolean {
+ * tests is kept. Bare programs are compared by requested function coverage.
+ * Ties go to the later run. */
+export function betterHeld(next: HeldCode, held: HeldCode | undefined, request = ""): boolean {
   if (!held) return true;
   if (next.origin !== held.origin) return next.origin === "verify_tests";
-  if (next.origin === "run_code") return true;
+  if (next.origin === "run_code") {
+    // A later timing or diagnostic program can run successfully while omitting
+    // the public functions the user asked for. Prefer the more complete draft.
+    const named = new Set([...request.matchAll(/\b([A-Za-z_$][\w$]*)\s*\(/g)].map(match => match[1]));
+    const coverage = (program: HeldCode) => {
+      const file = program.files[0];
+      if (!file || (file.language !== "python" && file.language !== "javascript")) return 0;
+      const declarations = chunks(file.content, file.language).chunks.filter(chunk => chunk.kind === "function").flatMap(chunk => chunk.names);
+      return new Set(declarations.filter(name => named.has(name))).size;
+    };
+    return !named.size || coverage(next) >= coverage(held);
+  }
   return (next.passedTests ?? 0) >= (held.passedTests ?? 0);
 }
 
 /** The answer delivered from the held version when the model's own final
  * answer cannot be had. It says what it is and what its last run showed. */
-export function heldCodeAnswer(held: HeldCode, reason: string): string {
+export function heldCodeAnswer(held: HeldCode, reason: string, codeOnly = false): string {
   const what = held.origin === "verify_tests"
     ? `the version of the code that passed the most of this session's tests, unchanged; ${held.total ? `it passed ${held.passedTests ?? 0} of ${held.total}${(held.passedTests ?? 0) < held.total ? " (the tests were written in this session and were not checked against the request)" : ""}` : "its test run reported no counts"}`
-    : "the last program executed in this session, unchanged; it ran to completion, including any checks it contains";
+    : "a program that ran to completion in this session and may contain only a partial implementation";
   const blocks = held.files.map(file => `${held.files.length > 1 && file.path ? `${file.path}:\n` : ""}\`\`\`${file.language ?? ""}\n${file.content.replace(/\r\n/g, "\n").replace(/\n+$/, "")}\n\`\`\``);
-  return `I could not finish writing the answer: ${reason}. Below is ${what}.\n\n${blocks.join("\n\n")}\n`;
+  const notice = `I could not finish writing the answer: ${reason}. Below is ${what}.`;
+  if (codeOnly && blocks.length === 1) {
+    const annotated = noteInsideCodeBlock(blocks[0], `Incomplete delivery: ${reason}. This is ${what}.`);
+    if (annotated) return annotated;
+  }
+  return `${notice}\n\n${blocks.join("\n\n")}\n`;
 }
 
 export interface TestRunCounts { passed?: boolean; total?: number; passedTests?: number; failedTests?: number; }

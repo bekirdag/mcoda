@@ -15,6 +15,16 @@ test("the held version is the test run with the most passing tests, and a test r
   assert.equal(betterHeld(run(2), run(5)), false, "a regression does not replace a better version");
 });
 
+test("a later timing probe cannot displace a program with more of the requested API", () => {
+  const program = (content: string) => ({ origin: "run_code" as const, files: [{ language: "python" as const, content }] });
+  const full = program("def encode(x): return x\ndef decode(x): return x\n");
+  const probe = program("def time_call(f): return f(1)\n");
+  const request = "Implement encode(x) and decode(x).";
+  assert.equal(betterHeld(probe, full, request), false);
+  assert.equal(betterHeld(full, probe, request), true);
+  assert.equal(betterHeld(full, full, request), true);
+});
+
 test("the delivered held version says what it is and keeps the code unchanged", () => {
   const code = "def merge_spans(spans):\n    return sorted(spans)\n";
   const text = heldCodeAnswer({ origin: "verify_tests", files: [{ path: "spans.py", language: "python", content: code }], passedTests: 4, total: 6 }, "the model did not return it before the time limit");

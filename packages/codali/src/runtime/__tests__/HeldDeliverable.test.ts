@@ -156,6 +156,41 @@ test("a code answer is not sent through the equation review because of a trivial
 const runCode = (source: string, timeoutSeconds?: number) => ({ ...reply(""), toolCalls: [{ id: "check", name: "run_code", args: { language: "python", source, ...(timeoutSeconds ? { timeoutSeconds } : {}) } }] });
 const ranCode = (events: SessionEvent[]) => events.some(event => event.type === "tool_receipt" && (event.data.receipt as { tool: string; status: string }).tool === "run_code" && (event.data.receipt as { status: string }).status === "success");
 
+test("a code-only fallback preserves its incomplete-delivery notice inside the block", async t => {
+  if (!executorStatus().available) { t.skip("OS isolation unavailable"); return; }
+  const config = structuredClone(base);
+  config.interaction = { strategy: "adaptive", toolExposure: "native", toolSelection: "progressive", maxModelCalls: 6, maxTotalTokens: 64000 };
+  let calls = 0;
+  const { controller, events } = await fixture(t, { name: "fixture", supportsToolCalls: true, generate: async request => {
+    if (++calls === 1) {
+      assert.match(request.messages[0].content, /complete implementation/);
+      return discover("run python program sandbox run_code");
+    }
+    if (calls === 2) return runCode("def sample(x): return x\nprint(sample(1))");
+    throw new ModelServiceError("service_unavailable", 503);
+  } }, config);
+  const answer = await controller.interact("Implement encode(x) and decode(x) in Python. Return exactly one fenced python code block, no prose.");
+  assert.ok(ranCode(events));
+  assert.match(answer.content, /^```python\n[\s\S]*# Incomplete delivery: [^\n]*partial implementation[^\n]*\n```$/);
+});
+
+test("an ordered numeric trace gets the execution tool early and keeps its draft when only arithmetic ran", async t => {
+  const config = structuredClone(base);
+  config.interaction = { strategy: "adaptive", toolExposure: "native", toolSelection: "progressive", maxModelCalls: 3, maxTotalTokens: 64000 };
+  let calls = 0;
+  const { controller, events } = await fixture(t, { name: "fixture", supportsToolCalls: true, generate: async request => {
+    if (++calls === 1) {
+      assert.match(request.messages[0].content, /execute the sequence in run_code/);
+      return { ...reply(""), toolCalls: [{ id: "part", name: "codali", args: { name: "calculate", args: { expression: "3+7" } } }] };
+    }
+    assert.doesNotMatch(request.messages[0].content, /Independently solve the original quantitative request/);
+    return reply('{"balance":12}');
+  } }, config);
+  const answer = await controller.interact("Apply these transactions in order to a balance of 3: add 7, withdraw 2, then add 4. Return only JSON with the balance.");
+  assert.equal(answer.content, '{"balance":12}');
+  assert.ok(events.some(e => e.type === "calculation_answer_audit_skipped" && e.data.reason === "requires_executed_trace"));
+});
+
 test("a check program whose own output is not reproducible does not make a retyped final look changed", async t => {
   if (!executorStatus().available) { t.skip("OS isolation unavailable"); return; }
   const config = structuredClone(base);

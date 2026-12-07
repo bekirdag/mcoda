@@ -390,12 +390,16 @@ const COMPUTE_WORDS = /\b(?:simulat|enumerat|comput|calculat|estimat|tally|proba
  * number of", "count the misses", "mean waiting time", not "what do you mean". */
 const OBJECT_WORDS = /\b(?:mean|expect\w*|determin\w*|count\w*|averag\w*|varian\w*|evaluat\w*)\s+(?:(?:the|a|an|of|each|all|total)\s+){0,3}(?:\w+\s+){0,2}?(?:numbers?|values?|totals?|sums?|rates?|times?|costs?|lengths?|sizes?|counts?|probabilit\w*|waits?|waiting|delays?|amounts?|percentages?|fractions?|ratios?|hits?|misses|events?|steps?|orderings?)\b/i;
 const NO_TOOLS = /\b(?:without (?:using )?(?:any )?(?:tools?|a calculator|code)|(?:do not|don't|never) (?:use|run|call) (?:any )?(?:tools?|code|a calculator)|no tools|by hand|mentally|in your head|from memory)\b/i;
+const ORDERED_TRACE = /\b(?:operations?|events?|steps?|requests?|transactions?)\s*,?\s+in (?:the (?:following|given) )?order\b|\b(?:sequence|trace) of (?:operations|events|requests|transactions)\b/i;
+const hasNumericInputs = (prompt: string): boolean => !NO_TOOLS.test(prompt) && (withoutNonQuantities(prompt).match(NUMBER) ?? []).length >= 4;
+/** A supplied sequence whose state must be updated after each operation. */
+export const requestNeedsTraceExecution = (prompt: string): boolean => ORDERED_TRACE.test(prompt) && hasNumericInputs(prompt);
 /** A request whose answer is a computed quantity over several stated inputs (an
  * event trace to simulate, orderings to count, a recurrence): one model call
  * cannot work it out reliably in its head. In cycle 7 a 22-event banker's
  * algorithm trace was answered in 24 seconds with counts that could not add up. */
 export const requestNeedsComputation = (prompt: string): boolean =>
-  (COMPUTE_WORDS.test(prompt) || OBJECT_WORDS.test(prompt)) && !NO_TOOLS.test(prompt) && (withoutNonQuantities(prompt).match(NUMBER) ?? []).length >= 4;
+  (ORDERED_TRACE.test(prompt) || COMPUTE_WORDS.test(prompt) || OBJECT_WORDS.test(prompt)) && hasNumericInputs(prompt);
 
 const VERSIONED = String.raw`(?:TLS|SSL|SSH|HTTP|IPv|TCP|QUIC|OAuth|USB|PCIe|DDR|Wi-?Fi|Bluetooth|Python|Node(?:\.js)?|Java|Go|Rust|Ruby|PHP|Perl|Ubuntu|Debian|RHEL|CentOS|Fedora|Alpine|Windows|macOS|iOS|Android|Postgres(?:QL)?|MySQL|MariaDB|SQLite|Redis|Kafka|Kubernetes|Docker|Chrome|Firefox|Safari|Edge|React|Angular|Vue|Django|Rails|Spring|Spark|Hadoop|Elasticsearch|MongoDB|Cassandra|Nginx|Apache|OpenSSL|Linux|v)`;
 const WHOLE_VERSIONED = String.raw`(?:HTTP|IPv|USB|DDR|PCIe|Java|Windows|iOS|Android|Python)`;
