@@ -1,0 +1,154 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { promises as fs } from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { SessionController, type SessionEvent } from "../SessionController.js";
+import { orchestrationHash, type ExperimentSwitches, type OrchestrationConfig } from "../../config/OrchestrationConfig.js";
+import type { Provider, ProviderRequest, ProviderResponse } from "../../providers/ProviderTypes.js";
+import { conflictingEdits } from "../AuditGuards.js";
+
+// Fresh variant written for the experiment switches (a library returns sorter);
+// it comes from no benchmark task.
+
+const base: OrchestrationConfig = { schemaVersion: 1, profile: "test", providers: { local: { adapter: "openai-compatible", baseUrl: "http://127.0.0.1:1/v1" } }, models: { model: { provider: "local", catalogId: "test", revision: "1", operations: ["chat.completions"], contextWindow: 32768, maxOutputTokens: 2048, supportsTools: true } }, bindings: { lead: { candidates: ["model"] }, router: { useBinding: "lead" }, reviewer: { useBinding: "lead" } } };
+const reply = (content: string, outputTokens = 20): ProviderResponse => ({ message: { role: "assistant", content }, usage: { inputTokens: 300, outputTokens, totalTokens: 300 + outputTokens } });
+const configWith = (experiments?: ExperimentSwitches): OrchestrationConfig => {
+  const config = structuredClone(base);
+  config.interaction = { strategy: "adaptive", maxModelCalls: 10, maxTotalTokens: 200000, timeoutMs: 1_800_000, ...(experiments ? { experiments } : {}) };
+  return config;
+};
+const fixture = async (t: test.TestContext, provider: Provider, config: OrchestrationConfig) => {
+  const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "codali-switch-")));
+  const storage = await fs.mkdtemp(path.join(os.tmpdir(), "codali-switch-state-"));
+  t.after(async () => { await fs.rm(root, { recursive: true, force: true }); await fs.rm(storage, { recursive: true, force: true }); });
+  const events: SessionEvent[] = [];
+  const controller = new SessionController({ workspaceRoot: root, storageRoot: storage, resolved: { config, hash: orchestrationHash(config), source: "test" }, provider, docdex: false, userInstructionsPath: false, onEvent: e => events.push(e), workingStyle: false });
+  return { controller, events };
+};
+
+const prompt = "Design the returns data flow for 18 library branches returning 4,500 items a day (2 kB per scan event), keep 365 days, and show a return on the patron's account within 300 s.";
+const draft = [
+  "## Volume", "The 18 branches return 4,500 items a day, which is 250 items per branch per day. Each scan event is 2 kB, so events take 9 MB per day.",
+  "## Retention", "Keeping 365 days needs about 3.285 GB on the catalogue server.",
+  "## Freshness", "Scan events are uploaded every 900 seconds. A return shows on the patron's account within 300 seconds.",
+  "## Operations", "Each sorter keeps its scans on local disk, retries the upload after a failure and resumes from the last acknowledged scan. ".repeat(30).trim(),
+  "## Summary", "In short: 9 MB of events a day, 3.285 GB a year, and uploads run every 900 seconds from each of the 18 branches.",
+].join("\n\n");
+const figures = [
+  { claim: "250 items per branch per day", expression: "4500 / 18", stated: 250, unit: "" },
+  { claim: "events take 9 MB per day", expression: "4500 * 2 / 1000", stated: 9, unit: "MB" },
+  { claim: "365 days needs about 3.285 GB", expression: "9 * 365 / 1000", stated: 3.285, unit: "GB" },
+];
+const target = { requirement: "a return shows on the account within 300 s", relation: "<=", limit: 300, unit: "s" };
+const stale = { first: "uploaded every 900 seconds", second: "A return shows on the patron's account within 300 seconds", why: "a 900 s upload cannot show a return within 300 s" };
+const draftCheck = JSON.stringify({ figures, targets: [{ ...target, expression: "900[s]", achievedClaim: "uploaded every 900 seconds" }], conflicts: [stale] });
+const met = { ...target, expression: "60[s]", achievedClaim: "uploaded every 60 seconds" };
+const cleanCheck = JSON.stringify({ figures, targets: [met], conflicts: [] });
+const edits = (...list: Array<[string, string]>) => JSON.stringify({ edits: list.map(([find, replace]) => ({ find, replace, reason: "fix" })) });
+const bothIntervals = edits(["uploaded every 900 seconds", "uploaded every 60 seconds"], ["uploads run every 900 seconds", "uploads run every 60 seconds"]);
+
+/** A provider that answers the draft, the figure checks and the audits from scripts; "fail" makes that request fail. */
+const scripted = (checkReplies: string[], auditReplies: string[]) => {
+  const seen = { checks: 0, audits: 0, solves: 0, other: 0 };
+  const provider: Provider = { name: "fixture", supportsToolCalls: true, generate: async (request: ProviderRequest) => {
+    const system = request.messages[0]?.content ?? "";
+    const next = (list: string[], index: number) => { const value = list[Math.min(index, list.length) - 1]; if (value === "fail") throw new Error("scripted failure"); return reply(value); };
+    if (system.startsWith("Check the draft's arithmetic")) return next(checkReplies, ++seen.checks);
+    if (/Internal consistency audit/.test(system)) return next(auditReplies, ++seen.audits);
+    if (system.startsWith("Solve the quantitative core")) { seen.solves++; return reply("not a solve"); }
+    seen.other++;
+    return reply(draft);
+  } };
+  return { provider, seen };
+};
+const types = (events: SessionEvent[], pattern: RegExp) => events.filter(event => pattern.test(event.type)).map(event => event.type);
+
+test("postDraft none delivers the first draft: no solve, no figure check, no audit, no clean-up", async t => {
+  const script = scripted([draftCheck], [bothIntervals]);
+  const { controller, events } = await fixture(t, script.provider, configWith({ postDraft: "none" }));
+  assert.equal((await controller.interact(prompt)).content, draft);
+  assert.deepEqual(script.seen, { checks: 0, audits: 0, solves: 0, other: 1 });
+  assert.deepEqual(types(events, /figure_check|independent_|consistency_answer_audit|self_correction/), []);
+  assert.equal(events.filter(event => event.type === "post_draft_skipped").length, 1);
+});
+
+test("postDraft none still completes an answer cut at an output limit", async t => {
+  const head = `${draft}\n\n## Fencing\nThe upload token check is:\n\`\`\`ts\nconst epoch = sorter.`, tail = "epoch + 1;\n```\nA stale sorter is rejected by that comparison.";
+  let calls = 0;
+  const { controller, events } = await fixture(t, { name: "fixture", supportsToolCalls: true, generate: async request => {
+    if (++calls === 1) return reply(head);
+    assert.match(request.messages[0].content, /Write only the continuation/);
+    return reply(tail);
+  } }, configWith({ postDraft: "none" }));
+  assert.equal((await controller.interact(prompt)).content, head + tail);
+  assert.equal(calls, 2);
+  assert.equal(events.filter(event => event.type === "answer_continued").length, 1);
+});
+
+test("postDraft single runs one audit round and keeps edits a scoped re-check clears", async t => {
+  const script = scripted([draftCheck, cleanCheck], [bothIntervals]);
+  const { controller, events } = await fixture(t, script.provider, configWith({ postDraft: "single" }));
+  const answer = (await controller.interact(prompt)).content;
+  assert.match(answer, /uploaded every 60 seconds/); assert.match(answer, /uploads run every 60 seconds/);
+  assert.doesNotMatch(answer, /900 seconds/);
+  assert.equal(script.seen.audits, 1); assert.equal(script.seen.checks, 2); assert.equal(script.seen.solves, 1);
+  const audit = events.find(event => event.type === "consistency_answer_audit")!;
+  assert.deepEqual([audit.data.mode, audit.data.edits, audit.data.revertedEdits, audit.data.rechecked, audit.data.reviewPasses], ["edits", 2, 0, true, 1]);
+  const recheck = events.filter(event => event.type === "figure_check")[1];
+  assert.equal(recheck.data.focused, true, "the re-check did not extract the whole answer again");
+});
+
+test("postDraft single never starts a second round; the same script under full does", async t => {
+  // The first audit fixes the target and leaves the summary's old interval: one issue fewer, one still open.
+  const partial = edits(["uploaded every 900 seconds", "uploaded every 60 seconds"]);
+  const stillOpen = JSON.stringify({ figures, targets: [met], conflicts: [{ first: "uploads run every 900 seconds", second: "A return shows on the patron's account within 300 seconds", why: "the summary still states the old interval" }] });
+  const run = async (experiments?: ExperimentSwitches) => {
+    const script = scripted([draftCheck, stillOpen, cleanCheck], [partial, edits(["uploads run every 900 seconds", "uploads run every 60 seconds"])]);
+    const { controller, events } = await fixture(t, script.provider, configWith(experiments));
+    return { answer: (await controller.interact(prompt)).content, script, events };
+  };
+  const full = await run();
+  assert.equal(full.script.seen.audits, 2);
+  assert.doesNotMatch(full.answer, /900 seconds/);
+  const single = await run({ postDraft: "single" });
+  assert.equal(single.script.seen.audits, 1);
+  assert.equal(single.script.seen.checks, 2);
+  assert.match(single.answer, /uploaded every 60 seconds/); assert.match(single.answer, /uploads run every 900 seconds/);
+  assert.equal(single.events.filter(event => event.type === "consistency_answer_audit").length, 1);
+});
+
+test("postDraft single undoes an edit that leaves the answer contradicting itself", async t => {
+  // The audit corrects the interval in one place; the re-check pairs the new statement with the old one in the summary.
+  const half = edits(["uploaded every 900 seconds", "uploaded every 60 seconds"]);
+  const contradiction = JSON.stringify({ figures, targets: [met], conflicts: [{ first: "uploaded every 60 seconds", second: "uploads run every 900 seconds", why: "two upload intervals" }] });
+  const script = scripted([draftCheck, contradiction], [half]);
+  const { controller, events } = await fixture(t, script.provider, configWith({ postDraft: "single" }));
+  assert.equal((await controller.interact(prompt)).content, draft);
+  const audit = events.find(event => event.type === "consistency_answer_audit")!;
+  assert.deepEqual([audit.data.edits, audit.data.revertedEdits, audit.data.changed], [1, 1, false]);
+});
+
+test("postDraft single keeps the draft when the revision is a rewrite or was not re-checked", async t => {
+  const rewrite = draft.replace("uploaded every 900 seconds", "uploaded every 60 seconds").replace("uploads run every 900 seconds", "uploads run every 60 seconds");
+  for (const [reason, checks, audits] of [["revision_not_scoped", [draftCheck, cleanCheck], [rewrite]], ["revision_not_rechecked", [draftCheck, "fail"], [bothIntervals]]] as const) {
+    const script = scripted([...checks], [...audits]);
+    const { controller, events } = await fixture(t, script.provider, configWith({ postDraft: "single" }));
+    assert.equal((await controller.interact(prompt)).content, draft, reason);
+    assert.deepEqual(events.filter(event => event.type === "consistency_answer_audit_rejected").map(event => event.data.reason), [reason]);
+    assert.equal(script.seen.audits, 1);
+    assert.equal(script.seen.checks, reason === "revision_not_scoped" ? 1 : 2, "a rewrite is refused before any second extraction");
+  }
+});
+
+test("an edit is tied to a contradiction only by text it wrote", () => {
+  const before = "The pump runs at 40 l/min. Later: the pump's 40 l/min fills the tank in 5 minutes.";
+  const edit = { find: "runs at 40 l/min", replace: "runs at 60 l/min" }, other = { find: "5 minutes", replace: "5 minutes exactly" };
+  const check = (conflicts: Array<{ first: string; second: string; why: string }>) => ({ figures: [], targets: [], conflicts });
+  // One side is the edit's own text: that edit is the culprit, the unrelated edit is not.
+  assert.deepEqual(conflictingEdits(check([{ first: "The pump runs at 60 l/min", second: "the pump's 40 l/min fills the tank", why: "two rates" }]), before, [edit, other]), { revert: [edit], unattributed: false });
+  // Both sides were already in the answer: nothing an edit did.
+  assert.deepEqual(conflictingEdits(check([{ first: "The pump runs at 40 l/min", second: "fills the tank in 5 minutes", why: "old" }]), before, [edit, other]), { revert: [], unattributed: false });
+  // A new statement no edit wrote in that form: the culprit cannot be named.
+  assert.deepEqual(conflictingEdits(check([{ first: "the tank fills in 3 minutes", second: "fills the tank in 5 minutes", why: "new" }]), before, [edit]), { revert: [], unattributed: true });
+});

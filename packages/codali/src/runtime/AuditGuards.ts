@@ -160,6 +160,23 @@ export const withoutReverted = (check: AnswerCheck, failures: IntroducedFailures
   targets: check.targets.filter(target => !failures.targets.includes(target.requirement)),
 });
 
+/** Edits that left the answer contradicting itself: the re-check lists a pair
+ * of statements that cannot both be true, and one of them is text an edit
+ * wrote (it was not in the answer before). The usual case is a figure
+ * corrected in one place while its old value stays in another. `unattributed`
+ * is set when such a statement cannot be tied to one edit. Used when no further
+ * audit round will resolve the pair. */
+export const conflictingEdits = (after: AnswerCheck, previousText: string, edits: AnswerEdit[]): { revert: AnswerEdit[]; unattributed: boolean } => {
+  const before = squash(previousText), revert = new Set<AnswerEdit>();
+  let unattributed = false;
+  for (const conflict of after.conflicts) for (const side of [conflict.first, conflict.second].map(squash)) {
+    if (!side || before.includes(side)) continue;
+    const culprits = edits.filter(edit => { const wrote = squash(edit.replace); return !!wrote.trim() && (wrote.includes(side) || side.includes(wrote)); });
+    if (culprits.length) culprits.forEach(edit => revert.add(edit)); else unattributed = true;
+  }
+  return { revert: edits.filter(edit => revert.has(edit)), unattributed };
+};
+
 /** A focused re-check (only the edited passages and their dependents were
  * extracted again) completed with the earlier results that still stand: a
  * figure from the previous check is kept when the new extraction did not list

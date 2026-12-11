@@ -91,8 +91,10 @@ export interface ExperimentSwitches {
   /** What follows the first complete draft of a long reasoned answer that used
    * no web research. "full": the independent solve, the figure check and up to
    * two audit rounds. "single": the independent solve, the figure check and one
-   * audit round. "none": the draft is delivered. Completing an answer cut at an
-   * output limit happens in every setting. */
+   * audit round, whose edits are delivered only if a re-check limited to them
+   * ran and found nothing they broke; a rewrite is not used. "none": the draft
+   * is delivered, with no check, audit or thinking-aloud clean-up. An answer
+   * cut at an output limit is completed in every setting. */
   postDraft?: "full" | "single" | "none";
   /** Research turns: write and hold a draft part-way through. Default true. */
   researchMidRunDraft?: boolean;
