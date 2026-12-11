@@ -359,7 +359,7 @@ test("checkpoint quotations retain the entire governing source paragraph across 
   assert.ok(select(price + "\n\n" + condition)?.includes(`“${price} ${condition}”`));
   assert.equal(select(condition + " This proposal was prepared at the most recent public meeting of the museum board. " + price), undefined);
   assert.equal(select("council approves the proposal. " + price, 28), undefined);
-  assert.ok(select("ends here.\n\n" + price, 28)?.includes(`“${price}”`));
+  assert.equal(select("ends here.\n\n" + price, 28), undefined);
 });
 
 test("per-finding receipt positions preserve an intervening correction and a later unrelated window", () => {
@@ -384,4 +384,19 @@ test("per-finding receipt positions preserve an intervening correction and a lat
     assert.ok(answer.includes(opening));
     assert.doesNotMatch(answer, /Entry costs seven credits|Only the findings above were established/);
   }
+});
+
+test("a short receipt preserves distant qualifications and the distinct prices of sibling sections", () => {
+  const url = "https://theatre.example/charges";
+  const price = "Entry costs seven credits for each adult.";
+  const select = (content: string) => checkpointAnswer(checkpointSources("browser_open", JSON.stringify({
+    url, content, httpStatus: 200, evidenceStatus: "retrieved",
+  })), "What is the current adult charge?", [], JSON.stringify({ findings: [{ page: 0, item: 0, quote: price }] }));
+  const condition = "These rates apply only during rehearsals.", units = "The amounts are per person.";
+  assert.ok(select([condition, units, price].join("\n\n"))?.includes(`“${condition} ${units} ${price}” (${url})`));
+  for (const title of [(value: string) => "## " + value, (value: string) => `- heading "${value}" [level=2]`]) {
+    const blocks = [title("Rehearsals"), "Passes are free.", title("Public performances"), price];
+    assert.ok(select(blocks.join("\n\n"))?.includes(`“${blocks.join("\n")}” (${url})`));
+  }
+  assert.equal(select([condition, "The amounts are stated per person for all participating groups and their guests.", units, price].join("\n\n")), undefined);
 });

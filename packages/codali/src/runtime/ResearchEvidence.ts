@@ -151,23 +151,17 @@ function emergencyReads(tool: string, output: string): Array<{ page: CheckpointP
     try { new URL(page.url); } catch { return []; }
     const end = typeof page.links?.offset === "number" ? Math.max(0, page.links.offset - (page.offset ?? 0)) : undefined;
     const body = page.content.slice(0, end).split(/(?:^|\n)Source links \(/u)[0];
-    // Offset windows may start or end inside a paragraph. A sentence stop
-    // alone does not establish the boundary of its governing source unit.
     const raw = body.trim();
     if (!raw) return [];
     const sectionContext = Array.isArray(page.sectionContext) ? page.sectionContext.filter((heading): heading is string => typeof heading === "string" && !!heading.trim()) : [];
     const observed: CheckpointPage = { source: page.url, passage: raw, ...(sectionContext.length ? { sectionContext } : {}),
       ...(typeof page.snapshotId === "string" ? { snapshotId: page.snapshotId } : {}), ...(Number.isSafeInteger(page.offset) ? { offset: page.offset } : {}) };
-    let passage = body.slice(0, 3000);
-    if ((page.offset ?? 0) > 0) {
-      const boundary = /\n[ \t]*\n/u.exec(passage);
-      passage = boundary ? passage.slice(boundary.index + boundary[0].length) : "";
-    }
-    if (body.length > 3000 || (typeof page.nextOffset === "number" || page.truncated === true) && body === page.content) {
-      const boundaries = [...passage.matchAll(/\n[ \t]*\n/gu)];
-      passage = passage.slice(0, boundaries.at(-1)?.index ?? 0);
-    }
-    return [{ page: observed, ...(passage.trim() ? { candidate: { ...observed, passage: passage.trim() } } : {}) }];
+    // A cropped source can omit a governing term at either end. Its observed
+    // material remains evidence for subsequent reads and provisional reports.
+    const omittedBody = (typeof page.nextOffset === "number" || page.truncated === true) && body === page.content;
+    const complete = !(page.offset || omittedBody) && raw.length <= 3000
+      && normalizedPassage([...sectionContext, raw].join(" ")).split(" ").length <= 25;
+    return [{ page: observed, ...(complete ? { candidate: observed } : {}) }];
   });
 }
 
@@ -189,27 +183,19 @@ export function selectCheckpoint(pages: CheckpointPage[], request: string, items
     if (!page || used.has(sourceKey(page.source)) || quote.length < 12 || quote.split(/\s+/u).length > 25 || !/[.!]$/u.test(quote)) continue;
     const item = items.find(candidate => candidate.id === finding.item);
     if (items.length ? !item : finding.item !== 0) continue;
-    // Quote the whole enclosing source paragraph and its section heading.
-    // Physical line wraps and sentence punctuation never delimit scope.
-    // Ambiguous repeated matches and over-budget contexts remain unresolved.
-    const quoteText = normalizedPassage(quote);
-    const sections = (page.sectionContext ?? []).map(normalizedPassage);
-    let selected: string | undefined, selectedScope = "";
-    const blocks = page.passage.split(/\n[ \t]*\n/u).map(normalizedPassage);
-    const heading = (text: string) => /^(?:#{1,6}\s+(.+)|- heading "([^"]+)"(?: \[level=\d+\])?)$/u.exec(text);
-    for (const [index, block] of blocks.entries()) {
-      const title = heading(block);
-      if (title) { sections.push(title[1] ?? title[2]); continue; }
-      if (!/[.!?]$/u.test(block) || (block !== quoteText && !block.split(/(?<=[.!?])\s+/u).includes(quoteText))) continue;
-      if (selected) { selected = undefined; break; }
-      // A separate introductory paragraph or following qualification can
-      // govern the quoted paragraph too. Preserve adjacent prose verbatim.
-      const adjacent = (text: string | undefined) => text && !heading(text) ? text : "";
-      selected = [adjacent(blocks[index - 1]), block, adjacent(blocks[index + 1])].filter(Boolean).join(" ");
-      selectedScope = [...new Set(sections)].join(" / ");
-    }
-    if (!selected || normalizedPassage(selectedScope + " " + selected).split(" ").length > 25) continue;
-    lines.push(`${item ? item.text + " " : ""}${selectedScope ? `In the source context “${selectedScope}”: ` : ""}“${selected}” (${page.source})`);
+    // Keep every word in the observed source unit. Neither sentence stops,
+    // line breaks nor arbitrary paragraph distances delimit a qualification.
+    const scope = (page.sectionContext ?? []).map(normalizedPassage).join(" / ");
+    const whole = normalizedPassage(page.passage), quoteText = normalizedPassage(quote);
+    if ((page.offset ?? 0) > 0 || normalizedPassage(scope + " " + whole).split(" ").length > 25) continue;
+    const matches = page.passage.split(/\n[ \t]*\n/u).map(normalizedPassage).filter(block =>
+      block === quoteText || block.split(/(?<=[.!?])\s+/u).includes(quoteText));
+    if (matches.length !== 1 || !/[.!?]$/u.test(matches[0])) continue;
+    // Render explicit headings in source order, keeping each sibling beside
+    // its own body. Other physical wraps can be joined without changing scope.
+    const structured = /^\s*(?:#{1,6}\s+|- heading\s+)/mu.test(page.passage);
+    const passage = structured ? page.passage.trim().replace(/\r\n?/gu, "\n").replace(/\n(?:[ \t]*\n)+/gu, "\n") : whole;
+    lines.push(`${item ? item.text + " " : ""}${scope ? `In the source context “${scope}”: ` : ""}“${passage}” (${page.source})`);
     if (page.position !== undefined) receipts.push({ source: page.source, position: page.position });
     used.add(sourceKey(page.source));
     if (item) coveredItems.add(item.id);
