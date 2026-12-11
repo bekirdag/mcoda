@@ -213,10 +213,16 @@ function governingTree(quote: string, quantity: string, unit: string | undefined
 /** Verify each method independently of its inputs and numerical result. The
  * source must establish the operator and the roles in this specific result.
  * Missing methods anywhere in a chain prevent that chain from certifying edits. */
-function checkedMethods(solve: IndependentSolve, request: string, records: unknown, unchangedFacts: string[] = []): Map<string, string> {
+function checkedMethods(solve: IndependentSolve, request: string, records: unknown, original: string, revised: string, retrieved: string[]): Map<string, string> {
   const valid = new Map<string, string>();
   if (!Array.isArray(records)) return valid;
-  const source = new Set([...statements(request), ...unchangedFacts]);
+  const before = new Set(statements(original)), after = new Set(statements(revised));
+  const observed = new Set(retrieved.flatMap(statements));
+  const source = new Set(statements(request));
+  // A page can corroborate an unchanged draft assertion. All available page
+  // assertions are still evidence when checking that relationship for disagreement.
+  for (const claim of observed) if (before.has(claim) && after.has(claim)) source.add(claim);
+  const evidence = new Set([...source, ...observed]);
   const names = new Map([...solve.inputs, ...solve.quantities].map(item => [identity(item.name), item.name]));
   const proven = new Set(solve.inputs.map(input => input.name));
   for (let size = -1; size !== proven.size;) {
@@ -227,9 +233,14 @@ function checkedMethods(solve: IndependentSolve, request: string, records: unkno
       if (rows.length !== 1 || typeof rows[0].statement !== "string" || !source.has(rows[0].statement)) continue;
       const expected = formula(q.expression, name => proven.has(name) ? name : undefined);
       if (!expected || governingTree(rows[0].statement, q.name, q.unit, names) !== expected) continue;
-      if ([...source].some(claim => {
+      if ([...evidence].some(claim => {
         const relation = governingTree(claim, q.name, q.unit, names);
-        return relation !== undefined && relation !== expected;
+        if (relation !== undefined) return relation !== expected;
+        if (!observed.has(claim)) return false;
+        const named = /^(?:for (.+?),|(.+?) (?:equals|=) )/iu.exec(claim);
+        if (named) return identity(named[1] ?? named[2]) === identity(q.name);
+        const words = identity(claim).match(/[a-z0-9]+/gu)?.join(" ") ?? "";
+        return (" " + words + " ").includes(" " + identity(q.name) + " ");
       })) continue;
       proven.add(q.name);
       valid.set(identity(q.name), rows[0].statement);
@@ -238,9 +249,9 @@ function checkedMethods(solve: IndependentSolve, request: string, records: unkno
   return valid;
 }
 
-export function verifiedClaims(solve: IndependentSolve, request: string, draft: string, raw: string, check: AnswerCheck): Set<string> {
+export function verifiedClaims(solve: IndependentSolve, request: string, draft: string, raw: string, check: AnswerCheck, retrieved: string[]): Set<string> {
   const parsed = parsedObject(raw), figures = parsed?.figures;
-  const methods = checkedMethods(solve, request, parsed?.methods);
+  const methods = checkedMethods(solve, request, parsed?.methods, draft, draft, retrieved);
   return Array.isArray(figures) ? new Set([...namedReceipts(solve, request, draft, figures, check)].filter(claim => methods.has(readback(claim)?.key ?? ""))) : new Set();
 }
 
@@ -424,11 +435,7 @@ export function singleRevisionDefect(raw: string, fresh: AnswerCheck, request: s
   // Malformed or unanchored conflicts cannot be parsed away to clear a candidate.
   if (data.conflicts.length || fresh.conflicts.length) return "unresolved_conflict";
   const proven = solve ? namedReceipts(solve, request, revised, data.figures, fresh) : new Set<string>();
-  // An unchanged draft assertion can supply a method only when a retrieved
-  // passage independently contains that same complete assertion.
-  const before = new Set(statements(original)), after = new Set(statements(revised));
-  const unchangedFacts = retrieved.flatMap(statements).filter(claim => before.has(claim) && after.has(claim));
-  const methods = solve ? checkedMethods(solve, request, data.methods, unchangedFacts) : new Map<string, string>();
+  const methods = solve ? checkedMethods(solve, request, data.methods, original, revised, retrieved) : new Map<string, string>();
   const checked = fresh.figures.filter(f => f.matches && !f.error);
   if (checked.length !== fresh.figures.length || data.figures.length !== checked.length) return "unsupported_figure";
   if (required.some(claim => !proven.has(claim) || !methods.has(readback(claim)?.key ?? ""))) return "unchecked_dependency";

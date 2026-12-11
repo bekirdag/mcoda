@@ -673,3 +673,37 @@ test("a governing fact in the draft needs independent source support", async t =
     assert.ok(events.some(e => e.type === "research_evidence"));
   }
 });
+
+test("a retrieved method must survive disagreement from pages outside the draft", async t => {
+  t.mock.method(DocdexClient.prototype, "initialize", async () => ({ repoId: "fixture" }));
+  t.mock.method(DocdexClient.prototype, "waitForIndex", async () => ({ num_docs: 1 }));
+  const serial = "For dispatch delay, receipt processing and label processing run in sequence; the duration ends when both finish.";
+  const parallel = serial.replace("in sequence", "in parallel");
+  const old = "Dispatch delay is 3 seconds.", corrected = "Dispatch delay is 5 seconds.";
+  const first = "Receipt processing is 2 seconds.", second = "Label processing is 3 seconds.";
+  const question = [first, second, "Design the dispatch schedule using the sorter handbook."].join(" ");
+  const solve = { inputs: [{ name: "receipt_processing", value: 2, unit: "seconds", quote: first }, { name: "label_processing", value: 3, unit: "seconds", quote: second }],
+    quantities: [{ name: "dispatch_delay", expression: "receipt_processing + label_processing", unit: "seconds" }] };
+  const result = { figures: [{ claim: corrected, expression: "2[seconds] + 3[seconds]", operands: ["receipt_processing", "label_processing"], stated: 5, unit: "seconds" }],
+    conflicts: [], methods: [{ name: "dispatch_delay", statement: serial }], editChecks: reviewed([corrected], serial) };
+  let pages: { url: string; content: string }[] = [];
+  t.mock.method(DocdexClient.prototype, "webResearch", async () => ({ pages }));
+  for (const [body, accepted] of [
+    [[serial, parallel], false], [[parallel, serial], false],
+    [[serial, "Dispatch delay depends on the slower operation."], false],
+    [[serial, parallel.replace("dispatch delay", "packaging delay")], true],
+  ] as const) {
+    pages = body.map((content, i) => ({ url: "https://sorter.example/rules/" + i, content }));
+    const initial = old + "\n" + serial;
+    const script = scripted([JSON.stringify({ figures: [], conflicts: [], readbacks: [old] }), JSON.stringify(result)], [edits([old, corrected])], initial, JSON.stringify(solve));
+    let opened = false;
+    const { controller, events } = await fixture(t, { ...script.provider, generate: async request => {
+      if (opened) return script.provider.generate(request);
+      opened = true;
+      return { ...reply(""), toolCalls: [{ id: "handbook", name: "codali", args: { name: "docdex_web_research", args: { query: "sorter handbook" } } }] };
+    } }, configWith({ postDraft: "single" }), true);
+    assert.equal((await controller.interact(question)).content, accepted ? initial.replace(old, corrected) : initial);
+    assert.deepEqual([script.seen.audits, script.seen.checks], [1, 2]);
+    assert.equal(events.some(e => e.type === "consistency_answer_audit_rejected"), !accepted);
+  }
+});
