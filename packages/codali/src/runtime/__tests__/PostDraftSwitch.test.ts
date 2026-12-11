@@ -669,6 +669,32 @@ test("each numeric token in a compound sentence needs its own grounded subject",
   }
 });
 
+test("a hyphenated interval needs its own disposition at the scaled value's offset", async t => {
+  const left = "The cold archive keeps logs for 900 seconds";
+  const partial = edits(["Upload interval is 900 seconds", intervals[0]]);
+  const base = JSON.parse(cleanCheck);
+  for (const dash of ["-", "‐", "‑", "–", "—", "−"]) {
+    for (const separate of [false, true]) {
+      const right = separate ? "the archive interval keeps backups" : "uploads recur";
+      const sentence = left + "; " + right + " on a 15" + dash + "minute interval.";
+      const original = draft.replace("Upload interval = 900 seconds.", sentence);
+      const script = scripted([draftCheck], [partial], original);
+      let seen: { offset: number; token: string }[] = [];
+      const { controller, events } = await fixture(t, { ...script.provider, generate: async request => {
+        if (!request.messages[0].content.startsWith("Check the draft's arithmetic and consistency after a scoped edit")) return script.provider.generate(request);
+        seen = JSON.parse(request.messages[1].content).occurrences;
+        const subjects = separate ? ["The cold archive", "the archive interval"] : ["The cold archive"];
+        return reply(JSON.stringify({ ...base, figures: base.figures.slice(0, 1), editChecks: base.editChecks.slice(0, 1),
+          occurrenceChecks: subjects.map((subject, index) => ({ ...seen[index], subject, relation: "different" })) }));
+      } }, configWith({ postDraft: "single" }));
+      const answer = (await controller.interact(prompt)).content;
+      assert.deepEqual(seen.map(({ offset, token }) => [offset, token]), [[sentence.indexOf("900"), "900"], [sentence.indexOf("15"), "15"]]);
+      assert.equal(answer, separate ? original.replace("Upload interval is 900 seconds", intervals[0]) : original);
+      assert.equal(events.some(e => e.type === "consistency_answer_audit_rejected" && e.data.reason === "unresolved_occurrence"), !separate);
+    }
+  }
+});
+
 test("a rechecked sum needs the governing method for this result", async t => {
   const old = "Dispatch delay is 3 seconds.", corrected = "Dispatch delay is 5 seconds.";
   const first = "Receipt processing is 2 seconds.", second = "Label processing is 3 seconds.";

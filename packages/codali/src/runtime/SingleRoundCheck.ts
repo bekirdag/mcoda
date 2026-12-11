@@ -396,9 +396,13 @@ function distinctOwner(subject: string, quantity: string, object = ""): boolean 
   return owner.length > 0 && affected.length > 0 && !participants.some(word => affected.includes(word));
 }
 
+// A quantity can be written as a measure or as a hyphenated modifier.
+// Read its unit without normalizing the passage or moving the token offset.
+const followingUnit = /^\s*(?:\p{Dash}\s*)?([\p{L}%]+(?:(?:\s*\/\s*|\s+per\s+)[\p{L}]+)*)/u;
+
 function sameRemovedScalar(passage: string, match: RegExpMatchArray, old: { value: number; unit: string }): boolean {
   const value = Number(match[0].replace(/,/gu, ""));
-  const unit = /^\s*([\p{L}%]+(?:(?:\s*\/\s*|\s+per\s+)[\p{L}]+)*)/u.exec(passage.slice(match.index! + match[0].length))?.[1];
+  const unit = followingUnit.exec(passage.slice(match.index! + match[0].length))?.[1];
   const from = parseUnit(old.unit, "bytes", true), found = parseUnit(unit, "bytes", true);
   // Unspecified units and arbitrary prose after a number cannot disprove a
   // match. Explicit physical or compound units can, including a change of scale.
@@ -438,10 +442,12 @@ function occurrenceOwner(item: Occurrence): string | undefined {
     start = delimiter.index! + delimiter[0].length;
   }
   const before = item.passage.slice(start, item.offset), after = item.passage.slice(item.offset + item.token.length, end);
-  const clause = assertion((before + "@" + after).trim());
-  const matches = /^(the [\p{L}-]+(?: [\p{L}-]+){0,3}) keeps ([\p{L}-]+) (?:for @\s+([\p{L}]+)|@\s+([\p{L}]+) apart)$/iu.exec(clause);
+  const valueUnit = followingUnit.exec(after);
+  if (!valueUnit) return undefined;
+  const clause = assertion((before + "@" + after.slice(valueUnit[0].length)).trim());
+  const matches = /^(the [\p{L}-]+(?: [\p{L}-]+){0,3}) keeps ([\p{L}-]+) (?:for @|@ apart|on (?:a|an) @ interval)$/iu.exec(clause);
   if (!matches || !distinctOwner(matches[1], item.quantity, matches[2])) return undefined;
-  const unit = parseUnit(matches[3] ?? matches[4], "bytes", true);
+  const unit = parseUnit(valueUnit[1], "bytes", true);
   return unit?.dims.time === 1 && Object.keys(unit.dims).length === 1 ? matches[1] : undefined;
 }
 
