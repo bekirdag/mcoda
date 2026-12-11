@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { draftAnchors, researchPacket, selectResearchEvidence, type ResearchPacket } from "../ResearchEvidence.js";
+import { checkpointAnswer, checkpointSources, draftAnchors, researchPacket, selectResearchEvidence, type ResearchPacket } from "../ResearchEvidence.js";
 
 test("draft anchors are exact quotes and specific figures, not years or small numbers", () => {
   const anchors = draftAnchors('s 63D: “Civil penalty: 30,000 penalty units” under F2025L00889, made in 2025, section 12, on 10 Dec.');
@@ -297,4 +297,16 @@ test("an item the answer leaves out is recorded as absent, with what was tried f
   const ledger = researchLedger(items, { answer, packets, attempts: [{ query: "Varrow footbridge opening" }], request });
   assert.equal(ledger[3].state, "absent");
   assert.deepEqual(ledger[3].attempts, []);
+});
+
+test("an emergency finding preserves the condition before a source line wrap", () => {
+  const url = "https://museum.example/hours";
+  const output = (offset: number) => JSON.stringify({ url, offset, content: "Only during the exhibition,\nthe reading room opens on Sundays. Regular weekday hours continue.",
+    httpStatus: 200, evidenceStatus: "retrieved" });
+  const answer = (offset: number, quote: string) => checkpointAnswer(checkpointSources("browser_read", output(offset)), "When is the room open?", [],
+    JSON.stringify({ findings: [{ page: 0, item: 0, quote }] }));
+  assert.equal(answer(0, "the reading room opens on Sundays."), undefined);
+  assert.equal(answer(15, "the reading room opens on Sundays."), undefined);
+  assert.match(answer(0, "Only during the exhibition, the reading room opens on Sundays.") ?? "", /Only during the exhibition/);
+  assert.match(answer(15, "Regular weekday hours continue.") ?? "", /Regular weekday hours/);
 });

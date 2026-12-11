@@ -149,7 +149,7 @@ export function checkpointSources(tool: string, output: string): CheckpointPage[
     const end = typeof page.links?.offset === "number" ? Math.max(0, page.links.offset - (page.offset ?? 0)) : undefined;
     const body = page.content.slice(0, end).split(/(?:^|\n)Source links \(/u)[0];
     // The first line in an offset read may begin halfway through a qualified claim.
-    const passage = ((page.offset ?? 0) > 0 ? body.replace(/^[^\n]*?(?:[.!?]\s+|\n|$)/u, "") : body).trim();
+    const passage = ((page.offset ?? 0) > 0 ? body.replace(/^[\s\S]*?(?:[.!?]\s+|$)/u, "") : body).trim();
     return passage ? [{ source: page.url, passage: passage.slice(0, 3000) }] : [];
   });
 }
@@ -168,8 +168,8 @@ export function checkpointAnswer(pages: CheckpointPage[], request: string, items
     if (!page || used.has(sourceKey(page.source)) || quote.length < 12 || quote.split(/\s+/u).length > 25 || !/[.!]$/u.test(quote)) continue;
     const item = items.find(candidate => candidate.id === finding.item);
     if (items.length ? !item : finding.item !== 0) continue;
-    const sentences = page.passage.split(/(?<=[.!?])\s+|\n+/u).map(part => part.trim());
-    if (!sentences.includes(quote)) continue;
+    const sentences = page.passage.replace(/\s+/gu, " ").split(/(?<=[.!?])\s+/u);
+    if (!sentences.includes(quote.replace(/\s+/gu, " "))) continue;
     lines.push(`${item ? item.text + " " : ""}“${quote}” (${page.source})`);
     used.add(sourceKey(page.source));
     if (item) coveredItems.add(item.id);
