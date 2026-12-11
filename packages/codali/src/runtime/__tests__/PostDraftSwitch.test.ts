@@ -74,6 +74,23 @@ test("postDraft none delivers the first draft: no solve, no figure check, no aud
   assert.equal(events.filter(event => event.type === "post_draft_skipped").length, 1);
 });
 
+test("draft-only preserves a concise design after an executed calculator call", async t => {
+  const config = configWith({ postDraft: "none" });
+  config.interaction!.calculator = true;
+  const concise = "Choose one shelf with 42 slots. Six rows of seven slots give each label its own position. " +
+    "Place the row marker at the entrance and leave a printed copy with the attendant.";
+  let calls = 0;
+  const { controller, events } = await fixture(t, { name: "fixture", supportsToolCalls: true, generate: async request => {
+    calls++;
+    if (calls === 1) return { ...reply(""), toolCalls: [{ id: "area", name: "codali", args: { name: "calculate", args: { expression: "6*7" } } }] };
+    assert.ok(request.messages.some(message => message.role === "tool" && message.content.includes("42")));
+    return reply(concise);
+  } }, config);
+  assert.equal((await controller.interact("Design a label shelf with 6 rows of 7 slots. Show the capacity.")).content, concise);
+  assert.equal(calls, 2);
+  assert.deepEqual(types(events, /^post_draft_skipped$|^calculation_answer_audit/), ["post_draft_skipped"]);
+});
+
 test("postDraft none still completes an answer cut at an output limit", async t => {
   const head = `${draft}\n\n## Fencing\nThe upload token check is:\n\`\`\`ts\nconst epoch = sorter.`, tail = "epoch + 1;\n```\nA stale sorter is rejected by that comparison.";
   let calls = 0;

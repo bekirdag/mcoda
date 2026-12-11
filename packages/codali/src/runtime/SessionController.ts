@@ -3055,7 +3055,6 @@ export class SessionController {
     const postDraft = experiments?.postDraft ?? "full";
     const consistencyAudit = async (decision: InteractionDecision): Promise<InteractionDecision> => {
       if (decision.mode !== "answer" || !longProse(decision)) return decision;
-      if (postDraft === "none") { await this.emit("post_draft_skipped", { reason: "experiment_post_draft_none", draftSha256: hash(decision.reply) }, false); return decision; }
       const solve = await independentSolve(decision.reply);
       const lookup = solve?.quantities.filter(quantity => quantity.value !== undefined) ?? [];
       const draftCheck = await answerCheck(decision.reply, 0, undefined, lookup);
@@ -3251,6 +3250,10 @@ export class SessionController {
       cleanSelfCorrections(await auditAnswerPasses(draft, outputTokens, outputLimited));
     const auditAnswerPasses = async (draft: InteractionDecision, outputTokens?: number, outputLimited = false): Promise<InteractionDecision> => {
       const decision = await completeCutOff(draft, outputTokens, outputLimited);
+      if (decision.mode === "answer" && !researchEvidence.length && postDraft === "none") {
+        await this.emit("post_draft_skipped", { reason: "experiment_post_draft_none", draftSha256: hash(decision.reply) }, false);
+        return decision;
+      }
       // The delivered values against the independent check, also when the last
       // answer came while finalizing (no numeric guidance then).
       if (crossCheckMark !== undefined && decision.mode === "answer") await recordCrossCheck(decision);
