@@ -286,18 +286,33 @@ function editedFields(original: string, revised: string, edits: AnswerEdit[]) {
   });
 }
 
+export interface DraftDependency { result: string; operands: string[] }
+
+export function draftDependencies(raw: string, draft: string): DraftDependency[] {
+  const rows = parsedObject(raw)?.figures;
+  if (!Array.isArray(rows)) return [];
+  const body = new Set(statements(draft));
+  return rows.flatMap(row => {
+    if (!row || typeof row.claim !== "string" || !body.has(row.claim) || !Array.isArray(row.operands)
+      || !row.operands.length || !row.operands.every((v: unknown) => typeof v === "string" && /^[a-z_][a-z0-9_]*$/iu.test(v))) return [];
+    const field = readback(row.claim);
+    return field ? [{ result: field.key, operands: row.operands.map(identity) }] : [];
+  });
+}
+
 /** Follow names in the independent formulas, not coincidentally equal operands.
  * Include each affected result still stated in the candidate under its own label. */
-export function possibleDependents(original: string, revised: string, edits: AnswerEdit[], solve?: IndependentSolve): string[] {
+export function possibleDependents(original: string, revised: string, edits: AnswerEdit[], solve?: IndependentSolve, draftLinks: DraftDependency[] = []): string[] {
   const changed = new Set(editedFields(original, revised, edits).flatMap(pair => pair ? [pair.from.key] : []));
   const downstream = new Set<string>();
+  const links = [...draftLinks, ...(solve?.quantities ?? []).map(q => ({ result: identity(q.name),
+    operands: (q.expression.match(/[a-z_][a-z0-9_]*/giu) ?? []).map(identity) }))];
   for (let size = -1; size !== changed.size;) {
     size = changed.size;
-    for (const quantity of solve?.quantities ?? []) {
-      const references = quantity.expression.match(/[a-z_][a-z0-9_]*/giu) ?? [];
-      if (!references.some(ref => changed.has(identity(ref)))) continue;
-      downstream.add(identity(quantity.name));
-      changed.add(identity(quantity.name));
+    for (const link of links) {
+      if (!link.operands.some(ref => changed.has(ref))) continue;
+      downstream.add(link.result);
+      changed.add(link.result);
     }
   }
   return statements(revised).filter(s => downstream.has(readback(s)?.key ?? ""));

@@ -298,28 +298,28 @@ test("single-round review repairs an omitted per-pass delay and the batch total 
   const text = [requestText, first, second, "Two batches contain 8 passes.", "Record 2 identifiers per row.", "## Operations", "Log the pass identifier at intake and acknowledge the last completed label before retrying. ".repeat(37)].join("\n").trim();
   const inputs = [["passes", 4, "", "Passes is 4."], ["wait", 11, "s", "Wait is 11 s."], ["count", 5, "", "Count is 5."], ["mark", 3, "s", "Mark is 3 s."], ["other_time", 26, "s", "Other time is 26 s."]].map(([name, value, unit, quote]) => ({ name, value, unit, quote }));
   for (const use of ["expanded", "chained", "circular", "unrelated"] as const) {
-  let checks = 0;
-  const { controller, events } = await fixture(t, { name: "fixture", supportsToolCalls: true, generate: async request => {
-    const system = request.messages[0].content;
-    if (system.startsWith("Solve the quantitative core")) return reply(JSON.stringify({ inputs, quantities: [{ name: "pass_time", meaning: "full pass duration", expression: "wait + count * mark", unit: "s" }, { name: "batch_time", expression: "passes * pass_time", unit: "s" }] }));
-    if (system.startsWith("Check the draft's arithmetic")) {
-      const revised = ++checks > 1;
-      return reply(JSON.stringify({ figures: [
-        { claim: revised ? corrected[0] : first, operands: ["wait", "count", "mark"], expression: revised ? "11[s] + 5 * 3[s]" : "5 * 3[s]", stated: revised ? 26 : 15, unit: "s" },
-        { claim: revised ? corrected[1] : second, operands: use === "expanded" ? ["passes", "wait", "count", "mark"] : ["passes", use === "circular" ? "batch_time" : use === "unrelated" ? "other_time" : "pass_time"], expression: revised ? (use === "expanded" ? "4 * (11[s] + 5 * 3[s])" : "4 * 26[s]") : "4 * 15[s]", stated: revised ? 104 : 60, unit: "s" },
-        ...(!revised ? [{ claim: "Two batches contain 8 passes.", expression: "4[passes] + 4[passes]", stated: 8, unit: "passes" }] : []),
-       ], targets: [], conflicts: [], ...(revised ? { editChecks: reviewed(corrected, requestText) } : {}), quantities: [{ name: "pass_time", claim: first, stated: 15, unit: "s" }] }));
-    }
-    if (system.includes("Internal consistency audit")) {
-      const packet = JSON.parse(request.messages[1].content);
-      const missed = packet.unusedInputs?.some((item: { name: string }) => item.name === "wait");
-      return reply(missed ? edits([first, corrected[0]], [second, corrected[1]]) : edits());
-    }
-    return reply(text);
-  } }, configWith({ postDraft: "single" }));
-  assert.equal((await controller.interact(requestText + (use === "unrelated" ? " Other time is 26 s." : ""))).content, use === "chained" || use === "expanded" ? text.replace(first, corrected[0]).replace(second, corrected[1]) : text, use);
-  assert.equal(events.find(event => event.type === "independent_check")?.data.compared, 1);
-  assert.equal(checks, 2);
+    let checks = 0;
+    const { controller, events } = await fixture(t, { name: "fixture", supportsToolCalls: true, generate: async request => {
+      const system = request.messages[0].content;
+      if (system.startsWith("Solve the quantitative core")) return reply(JSON.stringify({ inputs, quantities: [{ name: "pass_time", meaning: "full pass duration", expression: "wait + count * mark", unit: "s" }, { name: "batch_time", expression: "passes * pass_time", unit: "s" }] }));
+      if (system.startsWith("Check the draft's arithmetic")) {
+        const revised = ++checks > 1;
+        return reply(JSON.stringify({ figures: [
+          { claim: revised ? corrected[0] : first, operands: ["wait", "count", "mark"], expression: revised ? "11[s] + 5 * 3[s]" : "5 * 3[s]", stated: revised ? 26 : 15, unit: "s" },
+          { claim: revised ? corrected[1] : second, operands: use === "expanded" ? ["passes", "wait", "count", "mark"] : ["passes", use === "circular" ? "batch_time" : use === "unrelated" ? "other_time" : "pass_time"], expression: revised ? (use === "expanded" ? "4 * (11[s] + 5 * 3[s])" : "4 * 26[s]") : "4 * 15[s]", stated: revised ? 104 : 60, unit: "s" },
+          ...(!revised ? [{ claim: "Two batches contain 8 passes.", expression: "4[passes] + 4[passes]", stated: 8, unit: "passes" }] : []),
+         ], targets: [], conflicts: [], ...(revised ? { editChecks: reviewed(corrected, requestText) } : {}), quantities: [{ name: "pass_time", claim: first, stated: 15, unit: "s" }] }));
+      }
+      if (system.includes("Internal consistency audit")) {
+        const packet = JSON.parse(request.messages[1].content);
+        const missed = packet.unusedInputs?.some((item: { name: string }) => item.name === "wait");
+        return reply(missed ? edits([first, corrected[0]], [second, corrected[1]]) : edits());
+      }
+      return reply(text);
+    } }, configWith({ postDraft: "single" }));
+    assert.equal((await controller.interact(requestText + (use === "unrelated" ? " Other time is 26 s." : ""))).content, use === "chained" || use === "expanded" ? text.replace(first, corrected[0]).replace(second, corrected[1]) : text, use);
+    assert.equal(events.find(event => event.type === "independent_check")?.data.compared, 1);
+    assert.equal(checks, 2);
   }
 });
 
@@ -558,4 +558,17 @@ test("a computed field cannot override a contrary named stipulation", async t =>
   const { controller, events } = await fixture(t, script.provider, configWith({ postDraft: "single" }));
   assert.equal((await controller.interact(prompt + " Upload interval is 900 seconds.")).content, draft);
   assert.equal(events.find(e => e.type === "consistency_answer_audit_rejected")?.data.reason, "request_disagrees");
+});
+
+test("the initial check can identify a downstream field missing from the blind solve", async t => {
+  const line = "Monitoring timeout is 1800 seconds.";
+  const initial = draft + "\n" + line;
+  const prior = JSON.parse(draftCheck);
+  prior.figures.push({ claim: line, expression: "900[seconds] + 900[seconds]", operands: ["upload_interval", "upload_interval"], stated: 1800, unit: "seconds" });
+  const solve = JSON.parse(uploadSolve);
+  solve.quantities = solve.quantities.filter((q: { name: string }) => q.name !== "monitoring_timeout");
+  const script = scripted([JSON.stringify(prior), cleanCheck], [bothIntervals], initial, JSON.stringify(solve));
+  const { controller, events } = await fixture(t, script.provider, configWith({ postDraft: "single" }));
+  assert.equal((await controller.interact(prompt)).content, initial);
+  assert.equal(events.find(e => e.type === "consistency_answer_audit_rejected")?.data.reason, "unchecked_dependency");
 });

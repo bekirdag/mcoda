@@ -54,7 +54,7 @@ import { ToolRegistry, toolDescriptorFor } from "../tools/ToolRegistry.js";
 import { createCalculatorTool } from "../tools/calculation/CalculatorTool.js";
 import { checkAnswer, FIGURE_EXTRACTION_PROMPT, numberValues, RECHECK_FOCUS_NOTE, squash, type AnswerCheck } from "./FigureCheck.js";
 import { compareWithDraft, DISAGREEMENT_RATIO, INDEPENDENT_SOLVE_PROMPT, parseDraftQuantities, parseIndependentSolve, QUANTITY_LOOKUP_RULE, unusedInputs, type Disagreement, type IndependentSolve, type SolvedInput, type SolvedQuantity } from "./IndependentSolve.js";
-import { checkedReadbacks, completeSingleExtraction, groundedSolve, verifiedClaims, possibleDependents, scopedFields, type DesignSolve, SINGLE_SOLVE_NOTE, SINGLE_RECHECK_PROMPT, singleRevisionDefect, singleRoundCheck, singleRoundLookup } from "./SingleRoundCheck.js";
+import { checkedReadbacks, completeSingleExtraction, draftDependencies, type DraftDependency, groundedSolve, verifiedClaims, possibleDependents, scopedFields, type DesignSolve, SINGLE_SOLVE_NOTE, SINGLE_RECHECK_PROMPT, singleRevisionDefect, singleRoundCheck, singleRoundLookup } from "./SingleRoundCheck.js";
 import { carryForward, droppedProtected, editChangesProtected, editsToRevert, flaggedFigures, introducedFailures, openIssues, protectedFigures, stillProtected, withoutReverted } from "./AuditGuards.js";
 import { applyAnswerEdits, EDIT_FORMAT_RULE, endsInsideMarkup, parseAnswerEditList, structureLoss, type AnswerEdit } from "./AnswerEdits.js";
 import { SELF_CORRECTION_FIX_PROMPT, SELF_CORRECTION_NOTE, selfCorrections } from "./SelfCorrection.js";
@@ -3019,14 +3019,14 @@ export class SessionController {
       const { passages, removedValues } = editScope(edits);
       return (passages.length > 0 || removedValues.length > 0) && passages.join("").length < text.length * 0.5;
     };
-    const answerCheck = async (text: string, pass: number, focus?: { edits: AnswerEdit[]; previous: AnswerCheck | undefined; previousText: string }, lookup: SolvedQuantity[] = [], solve?: DesignSolve): Promise<(AnswerCheck & { quantities?: ReturnType<typeof parseDraftQuantities>; revisionDefect?: string; readbacks?: string[]; verified?: Set<string> }) | undefined> => {
+    const answerCheck = async (text: string, pass: number, focus?: { edits: AnswerEdit[]; previous: (AnswerCheck & { dependencies?: DraftDependency[] }) | undefined; previousText: string }, lookup: SolvedQuantity[] = [], solve?: DesignSolve): Promise<(AnswerCheck & { quantities?: ReturnType<typeof parseDraftQuantities>; revisionDefect?: string; readbacks?: string[]; verified?: Set<string>; dependencies?: DraftDependency[] }) | undefined> => {
       if (postDraft !== "single" && !checkableFigures(text)) return undefined;
       const { passages, removedValues } = editScope(focus?.edits ?? []);
       const focused = !!focus?.previous && (editsAreScoped(focus.edits, text) || postDraft === "single" && scopedFields(focus.previousText, text, focus.edits));
       const singleFocus = postDraft === "single" && focus && focused ? focus : undefined;
-      const required = singleFocus ? possibleDependents(singleFocus.previousText, text, singleFocus.edits, solve) : [];
+      const required = singleFocus ? possibleDependents(singleFocus.previousText, text, singleFocus.edits, solve, singleFocus.previous?.dependencies) : [];
       const request: ProviderRequest = { messages: [
-        { role: "system", content: singleFocus ? SINGLE_RECHECK_PROMPT : `${FIGURE_EXTRACTION_PROMPT}${postDraft === "single" ? "\nAlso return readbacks: complete named assertions or scalar JSON members copied exactly from the draft; include qualitative settings and their conflicting occurrences." : ""}${focused ? RECHECK_FOCUS_NOTE : ""}${lookup.length ? QUANTITY_LOOKUP_RULE : ""}` },
+        { role: "system", content: singleFocus ? SINGLE_RECHECK_PROMPT : `${FIGURE_EXTRACTION_PROMPT}${postDraft === "single" ? "\nAlso return readbacks: complete named assertions or scalar JSON members copied exactly from the draft; include qualitative settings and their conflicting occurrences. On each figure also give operands, the ordered names of the request inputs or draft quantities used by its formula. Use the complete labeled statement as its claim." : ""}${focused ? RECHECK_FOCUS_NOTE : ""}${lookup.length ? QUANTITY_LOOKUP_RULE : ""}` },
         { role: "user", content: JSON.stringify({ request: prompt, draft: text, ...(focused ? { changedPassages: passages, removedValues: [...new Set(removedValues)] } : {}), ...(singleFocus ? { edits: singleFocus.edits.map(({ find, replace }, edit) => ({ edit, find, replace })), possibleDependentClaims: required } : {}), ...(lookup.length ? { quantities: lookup.map(({ name, meaning, unit }) => ({ name, meaning, ...(unit ? { unit } : {}) })) } : {}) }) },
       ], toolChoice: "none", maxTokens: Math.min(limits.maxOutputTokens, 16384), temperature: 0, signal };
       if (!auditBudget(request)) return undefined;
@@ -3038,7 +3038,7 @@ export class SessionController {
       const extracted = checkAnswer(response.message.content, text, prompt);
       const fresh = postDraft === "single" ? singleFocus ? extracted : singleRoundCheck(extracted, text, prompt, focus?.previousText) : extracted;
       const revisionDefect = singleFocus && singleRevisionDefect(response.message.content, fresh, prompt, singleFocus.previousText, text, singleFocus.edits, required, solve, singleFocus.previous);
-      const check = { ...(postDraft === "single" ? { readbacks: checkedReadbacks(response.message.content, text), verified: solve && verifiedClaims(solve, prompt, text, response.message.content, fresh) } : {}), ...(revisionDefect ? { revisionDefect } : {}), ...(focused && !singleFocus ? carryForward(fresh, focus!.previous, focus!.previousText, text, focus!.edits) : fresh), ...(lookup.length ? { quantities: parseDraftQuantities(response.message.content, text) } : {}) };
+      const check = { ...(postDraft === "single" ? { readbacks: checkedReadbacks(response.message.content, text), dependencies: draftDependencies(response.message.content, text), verified: solve && verifiedClaims(solve, prompt, text, response.message.content, fresh) } : {}), ...(revisionDefect ? { revisionDefect } : {}), ...(focused && !singleFocus ? carryForward(fresh, focus!.previous, focus!.previousText, text, focus!.edits) : fresh), ...(lookup.length ? { quantities: parseDraftQuantities(response.message.content, text) } : {}) };
       await this.emit("figure_check", { pass, figures: check.figures.length, mismatches: check.figures.filter(result => !result.matches).length,
         normalised: check.figures.filter(result => result.normalised).length, ...(focused ? { focused: true, extracted: fresh.figures.length } : {}),
         unevaluated: check.figures.filter(result => result.error).length, suspect: check.figures.filter(result => result.suspect).length,
