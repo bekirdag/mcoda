@@ -403,10 +403,11 @@ const followingUnit = /^(?:\p{Dash}|\s*)([\p{L}%]+(?:(?:\s*\/\s*|\s+per\s+)[\p{L
 function sameRemovedScalar(passage: string, match: RegExpMatchArray, old: { value: number; unit: string }): boolean {
   const value = Number(match[0].replace(/,/gu, ""));
   const suffix = passage.slice(match.index! + match[0].length);
-  // An em dash can start a new clause even without spaces. Its wording
-  // cannot by itself rule out another occurrence of the exact old value.
-  if (value === old.value && /^[–—]/u.test(suffix)) return true;
-  const unit = followingUnit.exec(suffix)?.[1];
+  // A dash may introduce a unit or start a new clause. Keep the occurrence
+  // if either reading matches. Only an attached unit can establish ownership.
+  const dash = /^\s*\p{Dash}\s*/u.exec(suffix);
+  if (dash && value === old.value) return true;
+  const unit = followingUnit.exec(dash ? suffix.slice(dash[0].length) : suffix)?.[1];
   const from = parseUnit(old.unit, "bytes", true), found = parseUnit(unit, "bytes", true);
   // Unspecified units and arbitrary prose after a number cannot disprove a
   // match. Explicit physical or compound units can, including a change of scale.

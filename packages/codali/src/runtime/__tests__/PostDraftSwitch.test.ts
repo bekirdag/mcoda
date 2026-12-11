@@ -696,8 +696,12 @@ test("a hyphenated interval needs its own disposition at the scaled value's offs
 });
 
 test("a sentence dash cannot attach the next clause's unit to a stale value", async t => {
-  for (const separator of [" — ", "—", "— ", " —", "–"]) {
-    const passage = "The cold archive keeps logs for 900 seconds; measured in seconds, uploads recur every 900" + separator + "minutes would exceed the allowed delay.";
+  const forms = [
+    ...[" — ", "—", "— ", " —", "–"].map(separator => ({ unit: "seconds", value: "900", separator })),
+    { unit: "minutes", value: "15", separator: " — " },
+  ];
+  for (const { unit, value, separator } of forms) {
+    const passage = `The cold archive keeps logs for 900 seconds; measured in ${unit}, uploads recur every ${value}${separator}minutes are the units on the timer.`;
     const original = draft.replace("Upload interval = 900 seconds.", passage);
     const script = scripted([draftCheck], [edits(["Upload interval is 900 seconds", intervals[0]])], original);
     const clean = JSON.parse(cleanCheck);
@@ -710,7 +714,7 @@ test("a sentence dash cannot attach the next clause's unit to a stale value", as
         occurrenceChecks: [{ ...occurrences[0], subject: "The cold archive", relation: "different" }] }));
     } }, configWith({ postDraft: "single" }));
     assert.equal((await controller.interact(prompt)).content, original);
-    assert.deepEqual(offsets, [passage.indexOf("900"), passage.lastIndexOf("900")]);
+    assert.deepEqual(offsets, [passage.indexOf("900"), passage.lastIndexOf(value)]);
     assert.ok(events.some(e => e.type === "consistency_answer_audit_rejected" && e.data.reason === "unresolved_occurrence"));
   }
 });
