@@ -246,3 +246,54 @@ test("researchAudit off: the answer is not audited against the passages, and its
     t.mock.restoreAll();
   }
 });
+
+test("thin qualifies an already superseded selection at the investigation entry point", async t => {
+  const url = "https://museum.example/fees", price = "Entry costs seven credits for each adult.";
+  const correction = "The seven-credit notice is withdrawn. Entry now costs nine credits.";
+  let read = false;
+  docdex(t, () => ({ url, content: "" }));
+  t.mock.method(DocdexClient.prototype, "webResearch", async () => {
+    read = true;
+    return { pages: [price, correction].map(content => ({ url, content, evidenceType: "fetched_excerpt" })) };
+  });
+  const { controller, events } = await fixture(t, { name: "fixture", supportsToolCalls: true, generate: async req => {
+    if (req.messages[0].content.startsWith("Select emergency research findings"))
+      return reply(JSON.stringify({ findings: [{ page: 0, item: 0, quote: price }] }));
+    if (!read) return search("fees", "museum entry fees");
+    throw new ModelServiceError("service_unavailable", 504);
+  } }, configWith({ researchMidRunDraft: false }));
+  const answer = (await controller.interact("Research the museum's current entry fee.")).content;
+  assert.deepEqual(events.find(e => e.type === "research_checkpoint_saved")?.data.selectedReceipts, [{ source: url, position: 1 }]);
+  assert.match(answer, /provisional/);
+  assert.ok(answer.includes(correction));
+  assert.doesNotMatch(answer, /Entry costs seven credits|Only the findings above were established/);
+});
+
+test("the first failed generation after resume retains evidence read after the saved coverage draft", async t => {
+  const url = "https://park.example/entry", first = "Entry costs seven credits for each adult.";
+  const correction = "The seven-credit notice is withdrawn. Entry now costs nine credits.";
+  const state = docdex(t, n => ({ url, content: n === 1 ? first : correction, evidenceType: "fetched_excerpt" }));
+  const draft = `Entry costs seven credits for each adult (${url}). I could not verify when the new rate takes effect.`;
+  const config = configWith({ researchMidRunDraft: false, researchAudit: false });
+  let drafted = false;
+  const { controller, events, root, storage } = await fixture(t, { name: "fixture", supportsToolCalls: true, generate: async req => {
+    if (req.messages[0].content.startsWith("Select emergency research findings")) return reply('{"findings":[]}');
+    if (!state.searches) return search("initial", "park entry fees");
+    if (!drafted) { drafted = true; return reply(draft); }
+    if (state.searches === 1) return search("revision", "effective date of revised charge");
+    throw new Error("fixture interrupted");
+  } }, config);
+  await assert.rejects(controller.interact("Research the park entry fee and its effective date."), /fixture interrupted/);
+  assert.equal(events.find(e => e.type === "research_coverage_draft_saved")?.data.draftPosition, 1);
+  let attempts = 0;
+  const resumedEvents: SessionEvent[] = [];
+  const resumed = new SessionController({ workspaceRoot: root, storageRoot: storage, resolved: { config, hash: orchestrationHash(config), source: "test" },
+    docdex: true, allowWeb: true, workingStyle: false, userInstructionsPath: false, onEvent: e => resumedEvents.push(e),
+    provider: { name: "fixture", supportsToolCalls: true, generate: async () => { attempts++; throw new ModelServiceError("service_unavailable", 504); } } });
+  await resumed.resume(controller.sessionId!);
+  const answer = (await resumed.continueInteraction()).content;
+  assert.ok(attempts >= 1);
+  assert.match(answer, /^The earlier draft below is provisional/);
+  assert.ok(answer.includes(correction));
+  assert.equal(resumedEvents.find(e => e.type === "research_draft_delivered")?.data.postDraftPackets, 1);
+});

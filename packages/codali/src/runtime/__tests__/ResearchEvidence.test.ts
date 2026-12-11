@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { ResearchFallbackEvidence, checkpointAnswer, checkpointSources, draftAnchors, researchPacket, selectResearchEvidence, type ResearchPacket } from "../ResearchEvidence.js";
+import { ResearchFallbackEvidence, selectCheckpoint, checkpointAnswer, checkpointSources, draftAnchors, researchPacket, selectResearchEvidence, type ResearchPacket } from "../ResearchEvidence.js";
 
 test("draft anchors are exact quotes and specific figures, not years or small numbers", () => {
   const anchors = draftAnchors('s 63D: “Civil penalty: 30,000 penalty units” under F2025L00889, made in 2025, section 12, on 10 Dec.');
@@ -308,7 +308,7 @@ test("an emergency finding preserves the condition before a source line wrap", (
   assert.equal(answer(0, "the reading room opens on Sundays."), undefined);
   assert.equal(answer(15, "the reading room opens on Sundays."), undefined);
   assert.match(answer(0, "Only during the exhibition, the reading room opens on Sundays.") ?? "", /Only during the exhibition/);
-  assert.match(answer(15, "Regular weekday hours continue.") ?? "", /Regular weekday hours/);
+  assert.equal(answer(15, "Regular weekday hours continue."), undefined);
 });
 
 test("an emergency quotation from a conditional section retains its heading", () => {
@@ -344,4 +344,44 @@ test("short verified receipts can supply an emergency evidence report", () => {
   const emergency = new ResearchFallbackEvidence(), url = "https://works.example/time";
   emergency.observe("browser_open", JSON.stringify({url, httpStatus:200, evidenceStatus:"retrieved",content:"Gates open at noon."}));
   assert.ok(emergency.report("When do gates open?", "research stopped")?.includes(`“Gates open at noon.” (${url})`));
+});
+
+test("checkpoint quotations retain the entire governing source paragraph across physical layouts", () => {
+  const url = "https://museum.example/fees";
+  const condition = "These figures apply only if the council approves the proposal.";
+  const price = "Entry costs seven credits for each adult.";
+  const select = (content: string, offset = 0) => checkpointAnswer(checkpointSources("browser_read",
+    JSON.stringify({ url, content, offset, evidenceStatus: "retrieved", httpStatus: 200 })), "What does entry cost?", [],
+    JSON.stringify({ findings: [{ page: 0, item: 0, quote: price }] }));
+  for (const text of [condition + " " + price, condition + "\n\n" + price, condition.replace("the council", "the\ncouncil") + "\n" + price]) {
+    assert.ok(select(text)?.includes(`“${condition} ${price}” (${url})`));
+  }
+  assert.ok(select(price + "\n\n" + condition)?.includes(`“${price} ${condition}”`));
+  assert.equal(select(condition + " This proposal was prepared at the most recent public meeting of the museum board. " + price), undefined);
+  assert.equal(select("council approves the proposal. " + price, 28), undefined);
+  assert.ok(select("ends here.\n\n" + price, 28)?.includes(`“${price}”`));
+});
+
+test("per-finding receipt positions preserve an intervening correction and a later unrelated window", () => {
+  const evidence = new ResearchFallbackEvidence();
+  const url = "https://museum.example/fees", hours = "https://museum.example/hours";
+  const price = "Entry costs seven credits for each adult.", correction = "The seven-credit notice is withdrawn. Entry now costs nine credits.";
+  const opening = "The museum opens at noon on Sundays.";
+  const read = (source: string, content: string, offset = 0) => evidence.observe("browser_read",
+    JSON.stringify({ url: source, content, offset, snapshotId: "page", httpStatus: 200, evidenceStatus: "retrieved" }));
+  const pages = [...read(url, price), ...read(url, correction), ...read(hours, opening)];
+  const selection = selectCheckpoint(pages, "Give admission fees and hours.", [], JSON.stringify({ findings: [
+    { page: 0, item: 0, quote: price }, { page: 2, item: 0, quote: opening },
+  ] }));
+  assert.ok(selection);
+  assert.deepEqual(selection.receipts, [{ source: url, position: 1 }, { source: hours, position: 3 }]);
+  evidence.markCheckpoint(selection.receipts);
+  for (const append of [false, true]) {
+    if (append) read(url, "Lost property is collected at reception.", 800);
+    const answer = evidence.delivery(selection.text, "Give admission fees and hours.");
+    assert.match(answer, /provisional/);
+    assert.ok(answer.includes(correction));
+    assert.ok(answer.includes(opening));
+    assert.doesNotMatch(answer, /Entry costs seven credits|Only the findings above were established/);
+  }
 });

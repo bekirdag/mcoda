@@ -9,7 +9,7 @@ import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { answerTestBundle, finalCodeRerun, unmatchedExecutedCode, type ExecutedAnswerCode, type TestRun } from "./AnswerVerification.js";
 import { betterHeld, definesCode, draftBeforeFailedCheck, firstDifference, heldCodeAnswer, languageOfPath, moduleBlocks, programRerun, requestAsksForCode, testRunNote, testRunSources, type ExecutedProgram, type HeldCode, type TestRunCounts } from "./CodeDeliverable.js";
-import { checkpointAnswer, ResearchFallbackEvidence, evidenceOutsideTranscript, evidenceReport, openResearchPoints, postDraftFindings, researchPacket, sameSearch, selectResearchEvidence, type ResearchPacket } from "./ResearchEvidence.js";
+import { selectCheckpoint, ResearchFallbackEvidence, evidenceOutsideTranscript, evidenceReport, openResearchPoints, postDraftFindings, researchPacket, sameSearch, selectResearchEvidence, type ResearchPacket } from "./ResearchEvidence.js";
 import { checkCitationDelivery, CitationProvenance, linkKey, linksIn, markUnretrievedLinks } from "./CitationCheck.js";
 import { ledgerGuidance, openItems, packetPages, readPageKeys, requestedItems, researchLedger, unreadCitations, type ResearchAttempt } from "./ResearchEvidence.js";
 import { retainRootCoverage } from "./PlanCoverage.js";
@@ -156,7 +156,7 @@ interface InvocationReceipt {
   taskId?: string;
   attemptId?: string;
 }
-interface ResearchProgress { emergency?: ResearchFallbackEvidence; evidence: ResearchPacket[]; citations: CitationProvenance; draft?: string; checkpoint?: string }
+interface ResearchProgress { draftPosition?: number; emergency?: ResearchFallbackEvidence; evidence: ResearchPacket[]; citations: CitationProvenance; draft?: string; checkpoint?: string }
 interface SessionUsage { modelCalls: number; toolCalls: number; tokens: number; inputTokens: number; outputTokens: number; estimated: boolean; embeddingCalls?: number; embeddingTokens?: number; }
 class ModelBudgetError extends Error {}
 
@@ -482,6 +482,7 @@ export class SessionController {
   private unfinished: (ResearchProgress & { prompt: string }) | undefined;
   /** What the running answer turn has gathered so far, if it is a research turn. */
   private turnCitations?: CitationProvenance;
+  private turnEmergency?: ResearchFallbackEvidence;
   private turnProgress: (() => ResearchProgress) | undefined;
   /** Gathered research handed to the next answer turn when it continues an unfinished one. */
   private continuation: ResearchProgress | undefined;
@@ -990,9 +991,14 @@ export class SessionController {
       if (event.type === "research_evidence" && this.unfinished && event.data.packet && typeof event.data.packet === "object") this.unfinished.evidence.push(event.data.packet as ResearchPacket);
       if (event.type === "research_checkpoint_saved" && this.unfinished && typeof event.data.checkpoint === "string") {
         this.unfinished.checkpoint = event.data.checkpoint;
-        this.unfinished.emergency?.markCheckpoint();
+        this.unfinished.emergency?.markCheckpoint(event.data.selectedReceipts);
       }
-      if ((event.type === "research_draft_saved" || event.type === "research_coverage_draft_saved") && this.unfinished && typeof event.data.draft === "string") this.unfinished.draft = event.data.draft;
+      if ((event.type === "research_draft_saved" || event.type === "research_coverage_draft_saved") && this.unfinished && typeof event.data.draft === "string") {
+        this.unfinished.draft = event.data.draft;
+        const position = event.data.draftPosition;
+        this.unfinished.draftPosition = typeof position === "number" && Number.isSafeInteger(position) && position >= 0 && position <= (this.unfinished.emergency?.position ?? 0)
+          ? position : this.unfinished.emergency?.position;
+      }
       if (event.type === "interaction_result" && typeof event.data.content === "string") { this.conversation.push({ role: "assistant", content: event.data.content }); this.unfinished = undefined; }
       if (event.type === "conversation_state") this.messages = (event.data.messages as ProviderMessage[] | undefined) ?? [];
       if (event.type === "files_touched") for (const file of event.data.paths as string[]) this.touched.add(file);
@@ -1819,6 +1825,7 @@ export class SessionController {
     this.receipts.set(receipt.id, receipt);
     await this.emit("tool_receipt", { receipt });
     this.turnCitations?.observe({ ...receipt, output: rawOutput });
+    if (receipt.status === "success") this.turnEmergency?.observe(receipt.tool, rawOutput);
     if (uncertain) this.active?.abort(new Error(`Uncertain remote operation ${receipt.id}; reconcile the observed outcome before continuing`));
     else await this.clearFence(receipt.id);
     if (!uncertain && tool.name === "run_shell" && isVerificationCommand(args)) await this.applyVerificationGuide();
@@ -2390,6 +2397,9 @@ export class SessionController {
     this.turnFallback = undefined;
     this.turnProgress = undefined;
     this.turnCitations = citations;
+    if (this.options.resolved.config.interaction?.experiments?.researchMidRunDraft === false) {
+      this.turnEmergency = priorResearch?.emergency ?? new ResearchFallbackEvidence();
+    }
     try {
       if (!this.sessionId || this.state?.status === "completed") {
         const previous = this.sessionId; const priorConversation = this.conversation; const archive = new Map(this.contextArchive);
@@ -2610,6 +2620,7 @@ export class SessionController {
     } finally {
       this.continuation = undefined;
       this.turnCitations = undefined;
+      this.turnEmergency = undefined;
       this.closingModelTurn = this.active;
       await Promise.allSettled([...this.modelSettlements]);
       this.inspectionDocdexStart = undefined;
@@ -3507,10 +3518,11 @@ export class SessionController {
     let heldDraft: InteractionDecision | undefined;
     // Keep a small extractive fallback outside the investigation conversation.
     let checkpoint = this.continuation?.checkpoint;
+    let draftPosition = this.continuation?.draftPosition;
     let checkpointAttempts = 0;
     const thin = experiments?.researchMidRunDraft === false;
-    const emergency = this.continuation?.emergency ?? new ResearchFallbackEvidence();
-    const pendingPages = emergency.candidates().slice(-6);
+    const emergency = this.turnEmergency ?? new ResearchFallbackEvidence();
+    let lastOffered = 0;
     const emergencyReport = (reason: string): string | undefined => {
       if (experiments?.researchMidRunDraft !== false) return evidenceReport(researchEvidence, prompt, reason);
       return emergency.report(prompt, reason) ?? (researchAttempts.length || researchEvidence.length
@@ -3518,8 +3530,10 @@ export class SessionController {
     };
     const saveCheckpoint = async () => {
       if (experiments?.researchMidRunDraft !== false || heldDraft || checkpoint || checkpointAttempts >= 3
-        || !pendingPages.length) return;
-      const pages = pendingPages.splice(0).slice(-6);
+        || emergency.position <= lastOffered) return;
+      const pages = emergency.candidates(lastOffered).slice(-6);
+      lastOffered = emergency.position;
+      if (!pages.length) return;
       const timing = this.inspectionTiming(), usage = this.turnUsage();
       const room = timing ? timing.remainingMs - timing.answerReserveMs : 30000;
       const request: ProviderRequest = { messages: [
@@ -3532,10 +3546,11 @@ export class SessionController {
       checkpointAttempts++;
       const selected = await optionalPass("research_checkpoint", request, Math.min(30000, Math.floor(room / 2)), 1000);
       if (!selected || (selected.toolCalls ?? selected.message.toolCalls ?? []).length) return;
-      checkpoint = checkpointAnswer(pages, prompt, requested, selected.message.content);
-      if (checkpoint) {
-        emergency.markCheckpoint();
-        await this.emit("research_checkpoint_saved", { interactionId: this.interactionId, checkpoint });
+      const selection = selectCheckpoint(pages, prompt, requested, selected.message.content);
+      if (selection) {
+        checkpoint = selection.text;
+        emergency.markCheckpoint(selection.receipts);
+        await this.emit("research_checkpoint_saved", { interactionId: this.interactionId, checkpoint, selectedReceipts: selection.receipts });
       }
     };
     const deliverCheckpoint = async (saved: string, reason: string): Promise<InteractionDecision> => {
@@ -3555,16 +3570,21 @@ export class SessionController {
     }
     // If the turn's own time limit cuts in anywhere (a tool, a check, a request
     // the guards did not bound), what has been gathered is still delivered.
-    this.turnProgress = () => ({ evidence: [...researchEvidence], citations, draft: heldDraft?.reply, checkpoint, emergency });
+    this.turnProgress = () => ({ evidence: [...researchEvidence], citations, draft: heldDraft?.reply, draftPosition, checkpoint, emergency });
     // The evidence in hand when the held draft was written. What is read after
     // it is delivered with the draft (model-free) if the final answer that
     // would have used it is not written: in cycle 8 two turns delivered a
     // draft without 6-17 minutes of research done after it.
     const heldBasis = { reply: undefined as string | undefined, packets: new Set<ResearchPacket>() };
-    const noteHeld = () => { if (heldDraft && heldDraft.reply !== heldBasis.reply) { heldBasis.reply = heldDraft.reply; heldBasis.packets = new Set(thin ? emergency.packets() : researchEvidence); } };
+    const noteHeld = () => { if (!thin && heldDraft && heldDraft.reply !== heldBasis.reply) { heldBasis.reply = heldDraft.reply; heldBasis.packets = new Set(researchEvidence); } };
     const heldDelivery = async (data: Record<string, unknown>): Promise<InteractionDecision> => {
+      if (thin) {
+        const saved = emergency.draftDelivery(heldDraft!.reply, draftPosition ?? 0, prompt);
+        await this.emit("research_draft_delivered", { ...data, coveragePushes, draftSha256: hash(heldDraft!.reply), postDraftPackets: saved.later, postDraftFindings: saved.later > 0 }, false);
+        return { ...heldDraft!, reply: saved.reply };
+      }
       noteHeld();
-      const draft = heldDraft!, later = (thin ? emergency.packets() : researchEvidence).filter(packet => !heldBasis.packets.has(packet));
+      const draft = heldDraft!, later = researchEvidence.filter(packet => !heldBasis.packets.has(packet));
       const findings = later.length ? postDraftFindings(later, prompt) : undefined;
       await this.emit("research_draft_delivered", { ...data, coveragePushes, draftSha256: createHash("sha256").update(draft.reply).digest("hex"), postDraftPackets: later.length, postDraftFindings: !!findings }, false);
       return findings ? { ...draft, reply: `${draft.reply.trimEnd()}\n\n${findings}` } : draft;
@@ -3595,7 +3615,10 @@ export class SessionController {
       const items = ledgerGuidance(ledger, unread);
       if (!open.length && !items) return undefined;
       coveragePushes++; heldDraft = decision;
-      if (thin) await this.emit("research_coverage_draft_saved", { interactionId: this.interactionId, draft: decision.reply });
+      if (thin) {
+        draftPosition = emergency.position;
+        await this.emit("research_coverage_draft_saved", { interactionId: this.interactionId, draft: decision.reply, draftPosition });
+      }
       await this.emit("research_coverage_requested", { openPoints: open.length, itemsRequested: ledger.length, itemsOpen: openItems(ledger).length, unreadCitations: unread.length, push: coveragePushes, remainingMs: timing?.remainingMs ?? null, draftSha256: createHash("sha256").update(decision.reply).digest("hex") }, false);
       await this.emit("interaction_progress", { message: "The draft leaves points open; researching them while time remains" }, false);
       const minutes = timing ? `about ${Math.max(1, Math.floor((timing.remainingMs - timing.answerReserveMs) / 60_000))} minutes of research time remain and ` : "";
@@ -4196,10 +4219,6 @@ export class SessionController {
           if (researchAttempts.length > 400) researchAttempts.splice(0, researchAttempts.length - 400);
         }
         if (result.ok && researchTool) {
-          if (thin) {
-            const pages = emergency.observe(String(request.name), source);
-            if (!checkpoint && checkpointAttempts < 3) pendingPages.push(...pages);
-          }
           const packet = researchPacket(request.name as string, request.args, source);
           if (packet) {
             researchEvidence.push(packet);
