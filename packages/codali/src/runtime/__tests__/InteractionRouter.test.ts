@@ -2930,7 +2930,7 @@ test("an interrupted browser intent is qualified on first and subsequent resume"
   const source = "https://survey.example/harbour/sounding-18", interrupted = "https://survey.example/harbour/sounding/18";
   const passage = "The June survey at Marker S18 measured a navigable depth of 34 metres below the western approach.";
   const draft = "“" + passage + "” (" + interrupted + ").";
-  const run = async (resumes: number) => {
+  const run = async (resumes: number, failContinuation = false) => {
     const config = structuredClone(base);
     config.interaction = { strategy: "adaptive", experiments: { researchAudit: false }, maxModelCalls: 8, maxTotalTokens: 120000 };
     const options = { name: "fixture", supportsToolCalls: true, generate: async () => reply(draft) };
@@ -2952,10 +2952,17 @@ test("an interrupted browser intent is qualified on first and subsequent resume"
         docdex: false, workingStyle: false, userInstructionsPath: false });
       await client.resume(sessionId);
     }
+    if (failContinuation) {
+      t.mock.method(client as unknown as { loadInstructions(): Promise<void> }, "loadInstructions",
+        async () => { throw new Error("temporary instruction read failure"); }, { times: 1 });
+      await assert.rejects(client.continueInteraction(), /temporary instruction read failure/);
+      assert.equal(client.unfinishedInteraction?.evidence, 1);
+    }
     return (await client.continueInteraction()).content;
   };
   const first = await run(1), second = await run(2);
   assert.equal(first, second);
+  assert.equal(await run(1, true), first);
   assert.ok(first.includes(interrupted + " (link not opened in this session)"));
 });
 

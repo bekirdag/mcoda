@@ -2325,6 +2325,7 @@ export class SessionController {
    * gathered (evidence and, when one was saved, its draft) instead of starting
    * the research again. */
   async continueInteraction(): Promise<{ content: string; completed: boolean; mode: InteractionDecision["mode"] }> {
+    if (this.busy || this.interactionAbort) throw new Error("A turn is already running");
     const unfinished = this.unfinished;
     if (!unfinished) throw new Error("No unfinished answer to continue in this session");
     // The interrupted request was restored into the conversation; it is asked again, once.
@@ -2332,8 +2333,17 @@ export class SessionController {
     if (last?.role === "user" && last.content === unfinished.prompt) this.conversation.pop();
     this.continuation = unfinished;
     this.unfinished = undefined;
-    await this.emit("interaction_continued", { prompt: unfinished.prompt, evidence: unfinished.evidence.length, draft: !!unfinished.draft });
-    return this.interact(unfinished.prompt);
+    try {
+      await this.emit("interaction_continued", { prompt: unfinished.prompt, evidence: unfinished.evidence.length, draft: !!unfinished.draft });
+      return await this.interact(unfinished.prompt);
+    } catch (error) {
+      // Setup can fail before interact installs its own catch/finally.
+      if (this.continuation === unfinished) {
+        this.unfinished = unfinished;
+        this.continuation = undefined;
+      }
+      throw error;
+    }
   }
 
   async interact(prompt: string): Promise<{ content: string; completed: boolean; mode: InteractionDecision["mode"] }> {
@@ -2353,6 +2363,12 @@ export class SessionController {
     let timer: NodeJS.Timeout | undefined;
     let phase = "routing";
     const started = Date.now();
+    const priorResearch = this.continuation;
+    const citations = priorResearch?.citations ?? new CitationProvenance();
+    const savedResearch = () => this.turnProgress?.() ?? priorResearch ?? { evidence: [], citations };
+    this.turnFallback = undefined;
+    this.turnProgress = undefined;
+    this.turnCitations = citations;
     try {
       if (!this.sessionId || this.state?.status === "completed") {
         const previous = this.sessionId; const priorConversation = this.conversation; const archive = new Map(this.contextArchive);
@@ -2365,8 +2381,6 @@ export class SessionController {
       this.activeLimits = { ...effortBudget(this.options.resolved.config, "low"), maxTotalTokens: settings.maxTotalTokens,
         maxModelCalls: settings.maxModelCalls, maxOutputTokens: settings.maxOutputTokens,
         maxSteps: settings.maxInspectionSteps, maxToolCalls: settings.maxInspectionSteps * 2, timeoutMs: settings.timeoutMs };
-      this.turnFallback = undefined; this.turnProgress = undefined;
-      this.turnCitations = this.continuation?.citations ?? new CitationProvenance();
       if (!this.options.continuous) timer = setTimeout(() => abort.abort(Object.assign(new Error(phase === "routing"
         ? "Understanding this request took too long. Please try again."
         : "This answer reached its time limit. Your request and partial results were saved; inspect /usage before retrying."), { turnTimeLimit: true })), settings.timeoutMs);
@@ -2564,11 +2578,12 @@ export class SessionController {
       // A turn that failed for any reason other than the person stopping it can
       // be continued with /continue from what it gathered.
       const stoppedByUser = signal.aborted && !(signal.reason as { turnTimeLimit?: boolean } | undefined)?.turnTimeLimit;
-      if (!stoppedByUser) this.unfinished = { prompt, ...(this.turnProgress?.() ?? { evidence: [], citations: new CitationProvenance() }) };
+      if (!stoppedByUser) this.unfinished = { prompt, ...savedResearch() };
       await this.emit("interaction_failed", { interactionId: this.interactionId, prompt, message, phase, elapsedMs: Date.now() - started, cancelled: signal.aborted, resumable: !stoppedByUser, turnUsage: this.turnUsage() }).catch(() => undefined);
       await this.emit("turn_failed", { message, cancelled: signal.aborted }).catch(() => undefined);
       throw error;
     } finally {
+      this.continuation = undefined;
       this.turnCitations = undefined;
       this.closingModelTurn = this.active;
       await Promise.allSettled([...this.modelSettlements]);
