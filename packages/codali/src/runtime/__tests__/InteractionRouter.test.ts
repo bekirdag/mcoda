@@ -2170,7 +2170,7 @@ test("rewrite defects and unretrieved links are detected deterministically", () 
   const answer = "See [the spec](https://example.org/spec) and https://vendor.test/notes?v=2. Also [a memo](https://invented.test/memo) and https://invented.test/memo, plus https://other.test/a.";
   const marked = markUnretrievedLinks(answer, retrieved);
   assert.deepEqual(marked.unretrieved, ["https://invented.test/memo", "https://other.test/a"]);
-  assert.equal(marked.answer, "See [the spec](https://example.org/spec) and https://vendor.test/notes?v=2. Also [a memo](https://invented.test/memo) (link not opened in this session) and https://invented.test/memo, plus https://other.test/a (link not opened in this session).");
+  assert.equal(marked.answer, "See [the spec](https://example.org/spec) and https://vendor.test/notes?v=2. Also [a memo](https://invented.test/memo) (link not opened in this session) and https://invented.test/memo (link not opened in this session), plus https://other.test/a (link not opened in this session).");
   assert.deepEqual(markUnretrievedLinks("No links here.", retrieved), { answer: "No links here.", unretrieved: [] });
 });
 
