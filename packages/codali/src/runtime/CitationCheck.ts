@@ -1,47 +1,9 @@
+import { citationLinks, linksIn } from "./CitationLinks.js";
+export { linksIn };
 import { documentWithheld } from "../tools/browser/PageEvidence.js";
 
 /** Check citations against document evidence received during this investigation. */
 const LINK_NOTE = " (link not opened in this session)";
-const stripPunctuation = (url: string): string => url.replace(/[.,;:!*]+$/, "");
-
-interface Destination { start: number; urlStart: number; urlEnd: number; end: number; url: string; markdown: boolean }
-
-/** Locate the address and its enclosing link separately so notes never enter a
- * destination, its optional title, or an autolink's angle brackets. */
-function* destinations(text: string, exact?: (url: string) => boolean): Generator<Destination> {
-  const starts = /(?:\[(?:\\.|[^\[\]\\\n])*\]\([ \t]*<?|<)?https?:\/\//gi;
-  for (let match; (match = starts.exec(text));) {
-    const start = match.index;
-    const prefix = match[0].replace(/https?:\/\/$/i, "");
-    const markdown = prefix.startsWith("["), angle = prefix.endsWith("<");
-    const urlStart = start + prefix.length;
-    const delimiter = angle ? /[\r\n<>]/ : markdown ? /[\s<>]/ : /[\s<>\x22\x27\x60\\[\]]/;
-    let end = starts.lastIndex, depth = 0;
-    while (end < text.length) {
-      const c = text[end];
-      if (c === "\\" && markdown && /[\\()[\]<>]/.test(text[end + 1] ?? " ")) { end += 2; continue; }
-      if (delimiter.test(c)) break;
-      if (!angle && c === "(") depth++;
-      if (!angle && c === ")" && depth-- === 0) break;
-      end++;
-    }
-    let urlEnd = end;
-    if (!markdown && !angle && !exact?.(text.slice(urlStart, end))) urlEnd = urlStart + stripPunctuation(text.slice(urlStart, end)).length;
-    if (angle && text[end] === ">") end++;
-    if (markdown) {
-      const trailer = /^[ \t]*(?:(?:"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|\((?:\\.|[^()\\\n])*\))[ \t]*)?\)/.exec(text.slice(end));
-      if (trailer) end += trailer[0].length;
-    }
-    const raw = text.slice(urlStart, urlEnd);
-    const url = markdown ? raw.replace(/\\([\\()[\]<>])/g, "$1") : raw;
-    const linkEnd = markdown || angle ? end : urlEnd;
-    yield { start, end: linkEnd, urlStart, urlEnd, url, markdown };
-    starts.lastIndex = Math.max(end, starts.lastIndex);
-  }
-}
-
-export const linksIn = (text: string): string[] => [...destinations(text)].map(link => link.url);
-
 const httpUrl = (value: unknown): value is string => {
   if (typeof value !== "string" || !/^https?:\/\//i.test(value)) return false;
   try { const u = new URL(value); return !u.username && !u.password; } catch { return false; }
@@ -178,7 +140,7 @@ export function checkCitations(answer: string, evidence: CitationProvenance, pre
     keys.add(key); candidates.set(shape, keys);
   }
   let cursor = 0, marked = "";
-  for (const link of destinations(answer, url => evidence.pages.has(linkKey(url)))) {
+  for (const link of citationLinks(answer, url => evidence.pages.has(linkKey(url)))) {
     const before = answer.slice(cursor, link.start), whole = answer.slice(link.start, link.end);
     marked += before; cursor = link.end;
     const url = link.url, key = linkKey(url);
@@ -201,8 +163,7 @@ export function checkCitations(answer: string, evidence: CitationProvenance, pre
       cursor = warningEnd;
       const opened = target.url;
       if (!repaired.some(entry => entry.cited === url && entry.opened === opened)) repaired.push({ cited: url, opened });
-      const destination = link.markdown && answer[link.urlStart - 1] !== "<" ? opened.replace(/[\\()]/g, "\\$&") : opened;
-      marked += answer.slice(link.start, link.urlStart) + destination + answer.slice(link.urlEnd, link.end);
+      marked += link.replaceWith(opened);
     } else {
       marked += whole;
       if (!unretrieved.includes(url)) {

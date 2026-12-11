@@ -187,3 +187,29 @@ test("a later successful read removes precisely the adjacent runtime warning", (
   }
   assert.equal(checkCitations(other + NOTE, session()).answer, other + NOTE);
 });
+
+test("reference citations qualify the visible use while preserving its declaration, destination and title", () => {
+  const missing = "https://archive.example/missing", title = '"Survey"';
+  for (const use of ["[the report][r]", "[r][]", "[r]"]) {
+    for (const prefix of [true, false]) {
+      const definition = "[r]: <" + missing + "> " + title;
+      const render = (use: string) => prefix ? definition + "\n\nSee " + use + "." : "See " + use + ".\n\n" + definition;
+      assert.equal(checkCitations(render(use), session()).answer, render(use + NOTE));
+      assert.equal(checkCitations(render(use + NOTE), session(opened(missing))).answer, render(use));
+    }
+  }
+  const definition = '[r]: ' + other + ' "Survey"';
+  const result = checkCitations("See [report][r].\n\n" + definition, session(opened(minutes, quote, { canonicalUrl: other })));
+  assert.deepEqual(result.repaired, [{ cited: other, opened: minutes }]);
+  assert.ok(result.answer.startsWith('See [report](<' + minutes + '> "Survey").'));
+});
+
+test("multiline and nested Markdown labels keep valid destinations and titles when qualified or repaired", () => {
+  const missing = "https://archive.example/missing";
+  for (const label of ["[the\nreport]", "[the [archive]\nreport]"]) {
+    const link = label + '(\n' + missing + ' "Survey")';
+    assert.equal(checkCitations(link, session()).answer, link + NOTE);
+    assert.equal(checkCitations(link + NOTE, session(opened(missing))).answer, link);
+    assert.equal(checkCitations(link, session(opened(minutes, quote, { canonicalUrl: missing }))).answer, link.replace(missing, minutes));
+  }
+});
