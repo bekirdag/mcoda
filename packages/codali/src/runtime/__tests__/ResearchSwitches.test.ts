@@ -25,7 +25,7 @@ const fixture = async (t: test.TestContext, provider: Provider, config: Orchestr
   t.after(async () => { await fs.rm(root, { recursive: true, force: true }); await fs.rm(storage, { recursive: true, force: true }); });
   const events: SessionEvent[] = [];
   const controller = new SessionController({ workspaceRoot: root, storageRoot: storage, resolved: { config, hash: orchestrationHash(config), source: "test" }, provider, docdex: true, userInstructionsPath: false, onEvent: e => events.push(e), workingStyle: false, allowWeb: true, ...options });
-  return { controller, events };
+  return { controller, events, root, storage };
 };
 const search = (id: string, query: string) => ({ ...reply(""), toolCalls: [{ id, name: "codali", args: { name: "docdex_web_research", args: { query } } }] });
 const docdex = (t: test.TestContext, page: (count: number) => { url: string; content: string }) => {
@@ -122,6 +122,53 @@ test("thin delivers the saved finding if a later search consumes the turn deadli
   const answer = (await controller.interact(ferryPrompt)).content;
   assert.ok(answer.includes(`“${sentence}” (${url})`));
   assert.equal(events.find(e => e.type === "research_checkpoint_delivered")?.data.reason, "turn_time_limit");
+});
+
+for (const held of [false, true]) test(`thin fallback with an empty selector and a held draft ${held}`, async t => {
+  const sentence = "The amended spring timetable first took effect on 3 May.", url = "https://ferry.example/spring";
+  const state = docdex(t, () => ({ url, content: sentence, evidenceType: "fetched_excerpt" }));
+  const draft = `The spring timetable took effect on 3 May (${url}). I could not verify which vessel sailed that day.`;
+  let drafted = false;
+  const { controller, events } = await fixture(t, { name: "fixture", supportsToolCalls: true, generate: async req => {
+    if (req.messages[0].content.startsWith("Select emergency research findings")) return reply('{"findings":[]}');
+    if (!state.searches) return search("read", "spring timetable effective date");
+    if (held && !drafted) { drafted = true; return reply(draft); }
+    return { ...reply(""), toolCalls: Array.from({length: 24}, (_, i) => search(String(i), "ferry archives").toolCalls[0]) };
+  } }, configWith({ researchMidRunDraft: false }, { maxInspectionSteps: 6 }));
+  const answer = (await controller.interact(ferryPrompt)).content;
+  assert.ok(answer.includes(held ? draft : sentence));
+  assert.ok(events.some(e => e.type === (held ? "research_draft_delivered" : "research_evidence_delivered") && e.data.reason === "tool_budget_exhausted"));
+});
+
+for (const saved of [false, true]) test(`resumed thin research reconstructs receipt evidence with an earlier checkpoint ${saved}`, async t => {
+  const url = "https://park.example/fee";
+  const original = "The daily entry fee for the park is seven credits.";
+  const correction = "Correction: the park withdraws its earlier notice and the daily entry fee is nine credits.";
+  const state = docdex(t, n => ({ url, content: n === 1 ? original : correction, evidenceType: "fetched_excerpt" }));
+  const config = configWith({ researchMidRunDraft: false });
+  const { controller, root, storage } = await fixture(t, { name: "fixture", supportsToolCalls: true, generate: async req => {
+    if (req.messages[0].content.startsWith("Select emergency research findings")) return reply(JSON.stringify({
+      findings: saved ? [{item:0, page:0, quote:original}] : [] }));
+    if (!state.searches || saved && state.searches === 1) return search("read" + state.searches, "daily park entry fee " + state.searches);
+    throw new Error("fixture interrupted");
+  } }, config);
+  await assert.rejects(controller.interact("Research the daily entry fee for this park."), /fixture interrupted/);
+  const resumed = new SessionController({ workspaceRoot: root, storageRoot: storage, resolved: { config, hash: orchestrationHash(config), source:"test" },
+    docdex: true, allowWeb:true, workingStyle:false, userInstructionsPath:false, provider:{ name:"fixture", supportsToolCalls:true, generate: async req => {
+      if (req.messages[0].content.startsWith("Select emergency research findings")) return reply('{"findings":[]}');
+      throw new ModelServiceError("service_unavailable", 504);
+    }} });
+  await resumed.resume(controller.sessionId!);
+  const answer = (await resumed.continueInteraction()).content;
+  assert.ok(answer.includes(url));
+  if (saved) {
+    assert.match(answer, /provisional/);
+    assert.ok(answer.includes(correction));
+    assert.doesNotMatch(answer, /seven credits|Only the findings above were established/);
+  } else {
+    assert.match(answer, /evidence gathered, not an answer/);
+    assert.ok(answer.includes(original));
+  }
 });
 
 test("thin declines invented quotes and snippets with their qualifying words removed", async t => {

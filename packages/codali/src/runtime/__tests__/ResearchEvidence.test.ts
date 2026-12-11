@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { checkpointAnswer, checkpointSources, draftAnchors, researchPacket, selectResearchEvidence, type ResearchPacket } from "../ResearchEvidence.js";
+import { ResearchFallbackEvidence, checkpointAnswer, checkpointSources, draftAnchors, researchPacket, selectResearchEvidence, type ResearchPacket } from "../ResearchEvidence.js";
 
 test("draft anchors are exact quotes and specific figures, not years or small numbers", () => {
   const anchors = draftAnchors('s 63D: “Civil penalty: 30,000 penalty units” under F2025L00889, made in 2025, section 12, on 10 Dec.');
@@ -309,4 +309,39 @@ test("an emergency finding preserves the condition before a source line wrap", (
   assert.equal(answer(15, "the reading room opens on Sundays."), undefined);
   assert.match(answer(0, "Only during the exhibition, the reading room opens on Sundays.") ?? "", /Only during the exhibition/);
   assert.match(answer(15, "Regular weekday hours continue.") ?? "", /Regular weekday hours/);
+});
+
+test("an emergency quotation from a conditional section retains its heading", () => {
+  const quote = "Entry costs seven credits for each adult.";
+  const pages = checkpointSources("browser_open", JSON.stringify({ url: "https://fee.example/rules", evidenceStatus:"retrieved", httpStatus:200,
+    sectionContext:["Hypothetical fees if the application is approved"], content: quote }));
+  const answer = checkpointAnswer(pages, "What does entry cost?", [], JSON.stringify({findings:[{page:0,item:0,quote}]}));
+  assert.match(answer!, /Hypothetical fees if the application is approved[\s\S]*Entry costs seven credits/);
+});
+
+test("a complete sentence below a separately punctuated scope line carries that condition", () => {
+  const quote = "Entry costs seven credits for each adult.";
+  const pages = checkpointSources("browser_open", JSON.stringify({ url:"https://fee.example/scope", evidenceStatus:"retrieved", httpStatus:200,
+    content:"Terms only if the pending measure passes.\n" + quote }));
+  assert.match(checkpointAnswer(pages,"What does entry cost?",[],JSON.stringify({findings:[{page:0,item:0,quote}]}))!, /only if the pending measure passes[\s\S]+Entry costs seven credits/);
+});
+
+test("a later offset window qualifies the earlier checkpoint even when no full sentence can be selected", () => {
+  const emergency = new ResearchFallbackEvidence(), url = "https://works.example/status";
+  const reading = (content:string, offset = 0) => JSON.stringify({url, content, offset, httpStatus:200, evidenceStatus:"retrieved"});
+  const fact = "The earlier rate was seven credits per visitor.";
+  emergency.observe("browser_open",reading(fact)); emergency.markCheckpoint();
+  const checkpoint = `“${fact}” (${url})\n\nResearch stopped before I could verify the rest of the request. Only the findings above were established.`;
+  emergency.observe("browser_read",reading(fact));
+  assert.equal(emergency.delivery(checkpoint,"visitor fee"),checkpoint);
+  assert.deepEqual(emergency.observe("browser_read",reading("withdraws that notice and sets nine credits.",500)),[]);
+  const corrected = emergency.delivery(checkpoint,"visitor fee");
+  assert.match(corrected,/provisional[\s\S]*nine credits/);
+  assert.doesNotMatch(corrected,/seven credits|Only the findings above were established/);
+});
+
+test("short verified receipts can supply an emergency evidence report", () => {
+  const emergency = new ResearchFallbackEvidence(), url = "https://works.example/time";
+  emergency.observe("browser_open", JSON.stringify({url, httpStatus:200, evidenceStatus:"retrieved",content:"Gates open at noon."}));
+  assert.ok(emergency.report("When do gates open?", "research stopped")?.includes(`“Gates open at noon.” (${url})`));
 });

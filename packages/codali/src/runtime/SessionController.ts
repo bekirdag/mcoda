@@ -9,7 +9,7 @@ import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { answerTestBundle, finalCodeRerun, unmatchedExecutedCode, type ExecutedAnswerCode, type TestRun } from "./AnswerVerification.js";
 import { betterHeld, definesCode, draftBeforeFailedCheck, firstDifference, heldCodeAnswer, languageOfPath, moduleBlocks, programRerun, requestAsksForCode, testRunNote, testRunSources, type ExecutedProgram, type HeldCode, type TestRunCounts } from "./CodeDeliverable.js";
-import { checkpointAnswer, checkpointSources, evidenceOutsideTranscript, evidenceReport, openResearchPoints, postDraftFindings, researchPacket, sameSearch, selectResearchEvidence, type ResearchPacket } from "./ResearchEvidence.js";
+import { checkpointAnswer, ResearchFallbackEvidence, evidenceOutsideTranscript, evidenceReport, openResearchPoints, postDraftFindings, researchPacket, sameSearch, selectResearchEvidence, type ResearchPacket } from "./ResearchEvidence.js";
 import { checkCitationDelivery, CitationProvenance, linkKey, linksIn, markUnretrievedLinks } from "./CitationCheck.js";
 import { ledgerGuidance, openItems, readPageKeys, requestedItems, researchLedger, unreadCitations, type ResearchAttempt } from "./ResearchEvidence.js";
 import { retainRootCoverage } from "./PlanCoverage.js";
@@ -156,7 +156,7 @@ interface InvocationReceipt {
   taskId?: string;
   attemptId?: string;
 }
-interface ResearchProgress { evidence: ResearchPacket[]; citations: CitationProvenance; draft?: string; checkpoint?: string }
+interface ResearchProgress { emergency?: ResearchFallbackEvidence; evidence: ResearchPacket[]; citations: CitationProvenance; draft?: string; checkpoint?: string }
 interface SessionUsage { modelCalls: number; toolCalls: number; tokens: number; inputTokens: number; outputTokens: number; estimated: boolean; embeddingCalls?: number; embeddingTokens?: number; }
 class ModelBudgetError extends Error {}
 
@@ -951,7 +951,7 @@ export class SessionController {
     const transcript = await this.store.readTranscript(id);
     this.sequence = 0;
     this.gate.clearGrants();
-    const receiptOwners = new Map<string, CitationProvenance | undefined>();
+    const receiptOwners = new Map<string, ResearchProgress | undefined>();
     let continuing = false;
     for (const item of transcript) {
       const event = item.data.event as SessionEvent | undefined;
@@ -973,19 +973,26 @@ export class SessionController {
       }
       if (event.type === "tool_intent") {
         const receipt = event.data.receipt as unknown as InvocationReceipt;
-        receiptOwners.set(receipt.id, this.unfinished?.citations);
+        receiptOwners.set(receipt.id, this.unfinished);
       }
       if (event.type === "tool_receipt") {
         const receipt = event.data.receipt as unknown as InvocationReceipt;
         const archived = receipt.sourceSha256 && this.contextArchive.get(receipt.sourceSha256)?.content;
-        const owner = receiptOwners.has(receipt.id) ? receiptOwners.get(receipt.id) : this.unfinished?.citations;
-        owner?.observe({ ...receipt, output: archived || receipt.output });
+        const owner = receiptOwners.has(receipt.id) ? receiptOwners.get(receipt.id) : this.unfinished;
+        const output = archived || receipt.output;
+        owner?.citations.observe({ ...receipt, output });
+        if (owner && output && receipt.status === "success" && this.options.resolved.config.interaction?.experiments?.researchMidRunDraft === false) {
+          (owner.emergency ??= new ResearchFallbackEvidence()).observe(receipt.tool, output);
+        }
         if (receipt.status !== "pending") receiptOwners.delete(receipt.id);
       }
       if (event.type === "interaction_failed" && event.data.resumable === false) this.unfinished = undefined;
       if (event.type === "research_evidence" && this.unfinished && event.data.packet && typeof event.data.packet === "object") this.unfinished.evidence.push(event.data.packet as ResearchPacket);
-      if (event.type === "research_checkpoint_saved" && this.unfinished && typeof event.data.checkpoint === "string") this.unfinished.checkpoint = event.data.checkpoint;
-      if (event.type === "research_draft_saved" && this.unfinished && typeof event.data.draft === "string") this.unfinished.draft = event.data.draft;
+      if (event.type === "research_checkpoint_saved" && this.unfinished && typeof event.data.checkpoint === "string") {
+        this.unfinished.checkpoint = event.data.checkpoint;
+        this.unfinished.emergency?.markCheckpoint();
+      }
+      if ((event.type === "research_draft_saved" || event.type === "research_coverage_draft_saved") && this.unfinished && typeof event.data.draft === "string") this.unfinished.draft = event.data.draft;
       if (event.type === "interaction_result" && typeof event.data.content === "string") { this.conversation.push({ role: "assistant", content: event.data.content }); this.unfinished = undefined; }
       if (event.type === "conversation_state") this.messages = (event.data.messages as ProviderMessage[] | undefined) ?? [];
       if (event.type === "files_touched") for (const file of event.data.paths as string[]) this.touched.add(file);
@@ -1009,7 +1016,7 @@ export class SessionController {
       if (!tool?.readOnly && !shellRead) continue;
       const updated = { ...receipt, status: "failed" as const, output: "Interrupted: the process ended before this read-only operation finished. Nothing was changed; repeat it if it is still needed." };
       this.receipts.set(receipt.id, updated); await this.emit("tool_receipt", { receipt: updated }); await this.clearFence(receipt.id);
-      receiptOwners.get(receipt.id)?.observe(updated);
+      receiptOwners.get(receipt.id)?.citations.observe(updated);
       interrupted.push(receipt.id);
     }
     await this.emit("session_resumed", { goalRevision: this.state?.goalRevision, unresolvedInvocations: [...this.receipts.values()].filter(r => r.status === "pending").map(r => r.id), interruptedReads: interrupted });
@@ -3500,11 +3507,12 @@ export class SessionController {
     // Keep a small extractive fallback outside the investigation conversation.
     let checkpoint = this.continuation?.checkpoint;
     let checkpointAttempts = 0;
-    const pendingPages: ReturnType<typeof checkpointSources> = [];
-    const fallbackEvidence: ResearchPacket[] = [];
+    const thin = experiments?.researchMidRunDraft === false;
+    const emergency = this.continuation?.emergency ?? new ResearchFallbackEvidence();
+    const pendingPages = emergency.candidates().slice(-6);
     const emergencyReport = (reason: string): string | undefined => {
       if (experiments?.researchMidRunDraft !== false) return evidenceReport(researchEvidence, prompt, reason);
-      return evidenceReport(fallbackEvidence, prompt, reason) ?? (researchAttempts.length || researchEvidence.length
+      return emergency.report(prompt, reason) ?? (researchAttempts.length || researchEvidence.length
         ? `I could not finish the research because ${reason}. No supported answer was established. The requested findings remain unresolved.` : undefined);
     };
     const saveCheckpoint = async () => {
@@ -3524,9 +3532,13 @@ export class SessionController {
       const selected = await optionalPass("research_checkpoint", request, Math.min(30000, Math.floor(room / 2)), 1000);
       if (!selected || (selected.toolCalls ?? selected.message.toolCalls ?? []).length) return;
       checkpoint = checkpointAnswer(pages, prompt, requested, selected.message.content);
-      if (checkpoint) await this.emit("research_checkpoint_saved", { interactionId: this.interactionId, checkpoint });
+      if (checkpoint) {
+        emergency.markCheckpoint();
+        await this.emit("research_checkpoint_saved", { interactionId: this.interactionId, checkpoint });
+      }
     };
-    const deliverCheckpoint = async (reply: string, reason: string): Promise<InteractionDecision> => {
+    const deliverCheckpoint = async (saved: string, reason: string): Promise<InteractionDecision> => {
+      const reply = emergency.delivery(saved, prompt);
       await this.emit("research_checkpoint_delivered", { reason, chars: reply.length }, false);
       return recordResearchCoverage({ mode: "answer", reply, prepared: "", tools: "none", output: unconstrainedOutput() });
     };
@@ -3542,31 +3554,33 @@ export class SessionController {
     }
     // If the turn's own time limit cuts in anywhere (a tool, a check, a request
     // the guards did not bound), what has been gathered is still delivered.
-    this.turnProgress = () => ({ evidence: [...researchEvidence], citations, draft: heldDraft?.reply, checkpoint });
+    this.turnProgress = () => ({ evidence: [...researchEvidence], citations, draft: heldDraft?.reply, checkpoint, emergency });
     // The evidence in hand when the held draft was written. What is read after
     // it is delivered with the draft (model-free) if the final answer that
     // would have used it is not written: in cycle 8 two turns delivered a
     // draft without 6-17 minutes of research done after it.
     const heldBasis = { reply: undefined as string | undefined, packets: new Set<ResearchPacket>() };
-    const noteHeld = () => { if (heldDraft && heldDraft.reply !== heldBasis.reply) { heldBasis.reply = heldDraft.reply; heldBasis.packets = new Set(researchEvidence); } };
+    const noteHeld = () => { if (heldDraft && heldDraft.reply !== heldBasis.reply) { heldBasis.reply = heldDraft.reply; heldBasis.packets = new Set(thin ? emergency.packets() : researchEvidence); } };
     const heldDelivery = async (data: Record<string, unknown>): Promise<InteractionDecision> => {
       noteHeld();
-      const draft = heldDraft!, later = researchEvidence.filter(packet => !heldBasis.packets.has(packet));
+      const draft = heldDraft!, later = (thin ? emergency.packets() : researchEvidence).filter(packet => !heldBasis.packets.has(packet));
       const findings = later.length ? postDraftFindings(later, prompt) : undefined;
       await this.emit("research_draft_delivered", { ...data, coveragePushes, draftSha256: createHash("sha256").update(draft.reply).digest("hex"), postDraftPackets: later.length, postDraftFindings: !!findings }, false);
       return findings ? { ...draft, reply: `${draft.reply.trimEnd()}\n\n${findings}` } : draft;
     };
-    const checkpointOnFailure = async (reason: string, finalizing: boolean): Promise<InteractionDecision | undefined> => {
-      if (!checkpoint) return undefined;
-      return heldDraft ? recordResearchCoverage(await heldDelivery({ reason, finalizing })) : deliverCheckpoint(checkpoint, reason);
-    };
-    this.turnFallback = async (reason: string) => {
-      if (heldDraft) return recordResearchCoverage(await heldDelivery({ reason }));
+    const researchDelivery = async (reason: string, detail: string, finalizing?: boolean, error?: string): Promise<InteractionDecision | undefined> => {
+      if (heldDraft) return recordResearchCoverage(await heldDelivery({ reason, finalizing }));
       if (checkpoint) return deliverCheckpoint(checkpoint, reason);
-      const report = emergencyReport("the time limit for this answer was reached before it was written");
-      if (!report) return deliverHeldCode(reason, false, "the time limit for this answer was reached before it was written");
-      await this.emit("research_evidence_delivered", { reason, sourcePackets: researchEvidence.length, reportChars: report.length }, false);
+      const report = emergencyReport(detail);
+      if (!report) return undefined;
+      await this.emit("research_evidence_delivered", { reason, finalizing, error, sourcePackets: researchEvidence.length, reportChars: report.length }, false);
       return { mode: "answer", reply: report, prepared: "", tools: "none", output: unconstrainedOutput() };
+    };
+    const thinOnFailure = (reason: string, finalizing: boolean) => thin && (heldDraft || researchEvidence.length || emergency.packets().length || checkpoint)
+      ? researchDelivery(reason, "the investigation ended before the final answer could be written", finalizing) : undefined;
+    this.turnFallback = async (reason: string) => {
+      const detail = "the time limit for this answer was reached before it was written";
+      return await researchDelivery(reason, detail) ?? deliverHeldCode(reason, false, detail);
     };
     const coverageGuidance = async (decision: InteractionDecision, finalizing: boolean): Promise<string | undefined> => {
       if (postDraft !== "full") return undefined;
@@ -3580,6 +3594,7 @@ export class SessionController {
       const items = ledgerGuidance(ledger, unread);
       if (!open.length && !items) return undefined;
       coveragePushes++; heldDraft = decision;
+      if (thin) await this.emit("research_coverage_draft_saved", { interactionId: this.interactionId, draft: decision.reply });
       await this.emit("research_coverage_requested", { openPoints: open.length, itemsRequested: ledger.length, itemsOpen: openItems(ledger).length, unreadCitations: unread.length, push: coveragePushes, remainingMs: timing?.remainingMs ?? null, draftSha256: createHash("sha256").update(decision.reply).digest("hex") }, false);
       await this.emit("interaction_progress", { message: "The draft leaves points open; researching them while time remains" }, false);
       const minutes = timing ? `about ${Math.max(1, Math.floor((timing.remainingMs - timing.answerReserveMs) / 60_000))} minutes of research time remain and ` : "";
@@ -3858,16 +3873,11 @@ export class SessionController {
         const budgetExhausted = error instanceof ModelBudgetError && experiments?.researchMidRunDraft === false && researchEvidence.length > 0;
         if (!guard?.aborted && !outage && !budgetExhausted) throw error;
         const cause = budgetExhausted ? "model_budget_exhausted" : guard?.aborted ? "time_limit" : error instanceof ModelServiceError ? `${error.code}_${error.status}` : "transport_unavailable";
-        if (heldDraft) return recordResearchCoverage(await heldDelivery({ reason: cause, finalizing: budgeted.finalizing }));
-        if (checkpoint) return deliverCheckpoint(checkpoint, cause);
-        const report = emergencyReport(budgetExhausted ? "the model budget was exhausted" : guard?.aborted ? "the model did not return it before the time limit" : `the model service was unavailable (${cause.replace(/_/g, " ")})`);
-        if (!report) {
-          const held = await deliverHeldCode(cause, budgeted.finalizing, guard?.aborted ? "the model did not return it before the time limit" : `the model service was unavailable (${cause.replace(/_/g, " ")})`);
-          if (held) return held;
-          throw error;
-        }
-        await this.emit("research_evidence_delivered", { reason: cause, finalizing: budgeted.finalizing, error: (error instanceof Error ? error.message : String(error)).slice(0, 300), sourcePackets: researchEvidence.length, reportChars: report.length }, false);
-        return { mode: "answer", reply: report, prepared: "", tools: "none", output: unconstrainedOutput() };
+        const detail = budgetExhausted ? "the model budget was exhausted" : guard?.aborted ? "the model did not return it before the time limit" : `the model service was unavailable (${cause.replace(/_/g, " ")})`;
+        const saved = await researchDelivery(cause, detail, budgeted.finalizing, (error instanceof Error ? error.message : String(error)).slice(0, 300))
+          ?? await deliverHeldCode(cause, budgeted.finalizing, detail);
+        if (saved) return saved;
+        throw error;
       }
       signal.throwIfAborted();
       const calls = response.toolCalls ?? response.message.toolCalls ?? [];
@@ -3875,7 +3885,7 @@ export class SessionController {
         if (verificationPending) throw new Error("The code did not pass its supplied checks; an unchecked replacement cannot be marked complete.");
         if (/^\s*<tool_call>[\s\S]*<\/tool_call>\s*$/u.test(response.message.content)) {
           if (protocolRepairs++ >= 3 || this.turnUsage().modelCalls >= limits.maxModelCalls) {
-            const saved = await checkpointOnFailure("unexecuted_tool_markup", budgeted.finalizing);
+            const saved = await thinOnFailure("unexecuted_tool_markup", budgeted.finalizing);
             if (saved) return saved;
             throw new Error("The model returned unexecuted tool markup; no printed command was executed. The response and usage were saved.");
           }
@@ -3908,7 +3918,7 @@ export class SessionController {
           continue;
         }
         if (!response.message.content.trim()) {
-          const saved = await checkpointOnFailure("empty_reply", budgeted.finalizing);
+          const saved = await thinOnFailure("empty_reply", budgeted.finalizing);
           if (saved) return saved;
         }
         const parsed = parseNativeInteractionDecision(response);
@@ -3940,7 +3950,8 @@ export class SessionController {
       if (budgeted.finalizing && (calls.length !== 1 || !["start_work", "final_answer"].includes(calls[0].name))) {
         if (++finalViolations > 2 || this.turnUsage().modelCalls >= limits.maxModelCalls) {
           if (heldDraft) return recordResearchCoverage(await heldDelivery({ reason: "inspection_closed", finalizing: true }));
-          if (checkpoint) return deliverCheckpoint(checkpoint, "inspection_closed");
+          const research = await thinOnFailure("inspection_closed", true);
+          if (research) return research;
           const held = await deliverHeldCode("inspection_closed", true, "the model kept calling tools after inspection ended instead of writing it");
           if (held) return held;
           throw new Error("Only final delivery or the execution handoff is available after inspection ends; nothing further was executed.");
@@ -3951,7 +3962,7 @@ export class SessionController {
         continue;
       }
       if ((attempts += calls.length) > limits.maxToolCalls) {
-        const saved = await checkpointOnFailure("tool_budget_exhausted", budgeted.finalizing);
+        const saved = await thinOnFailure("tool_budget_exhausted", budgeted.finalizing);
         if (saved) return saved;
         throw new Error("Shared tool budget exhausted");
       }
@@ -4184,11 +4195,9 @@ export class SessionController {
           if (researchAttempts.length > 400) researchAttempts.splice(0, researchAttempts.length - 400);
         }
         if (result.ok && researchTool) {
-          if (experiments?.researchMidRunDraft === false && !checkpoint) {
-            const pages = checkpointSources(String(request.name), source);
-            if (checkpointAttempts < 3) pendingPages.push(...pages);
-            for (const page of pages) fallbackEvidence.push({ ...page, tool: String(request.name) });
-            if (fallbackEvidence.length > 128) fallbackEvidence.splice(0, fallbackEvidence.length, ...selectResearchEvidence(fallbackEvidence, prompt, "", 100000));
+          if (thin) {
+            const pages = emergency.observe(String(request.name), source);
+            if (!checkpoint && checkpointAttempts < 3) pendingPages.push(...pages);
           }
           const packet = researchPacket(request.name as string, request.args, source);
           if (packet) {
@@ -4233,7 +4242,7 @@ export class SessionController {
       }
       convergence.endRound();
     }
-    const saved = await checkpointOnFailure("tool_step_limit", true);
+    const saved = await thinOnFailure("tool_step_limit", true);
     if (saved) return saved;
     throw new Error("The answer reached its tool-step limit. Requests and results were saved.");
   }

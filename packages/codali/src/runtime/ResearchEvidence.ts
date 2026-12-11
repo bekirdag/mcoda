@@ -131,11 +131,11 @@ export function packetPages(packet: ResearchPacket): Array<{ source: string; pas
 /** Keys of the pages a packet shows the text of (see packetPages). */
 export const readPageKeys = (packet: ResearchPacket): string[] => packetPages(packet).filter(page => page.passage.trim()).map(page => sourceKey(page.source));
 
-type CheckpointPage = { source: string; passage: string };
+type CheckpointPage = { source: string; passage: string; sectionContext?: string[] };
 
 /** Emergency findings can quote the text of a successful read or fetch. A
  * discovery, generated summary or link appendix cannot supply a finding. */
-export function checkpointSources(tool: string, output: string): CheckpointPage[] {
+export function checkpointSources(tool: string, output: string, wholeStatements = true): CheckpointPage[] {
   let data;
   try { data = JSON.parse(output); } catch { return []; }
   if (!data || typeof data !== "object") return [];
@@ -143,14 +143,15 @@ export function checkpointSources(tool: string, output: string): CheckpointPage[
     ? data.pages.filter((page: { evidenceType?: string } | null) => page?.evidenceType === "fetched_excerpt")
     : (tool === "browser_open" || tool === "browser_read") && data.matchFound !== false && !data.urlTruncated
       && data.evidenceStatus === "retrieved" && Number.isInteger(data.httpStatus) && data.httpStatus >= 200 && data.httpStatus < 300 ? [data] : [];
-  return pages.flatMap((page: { url?: unknown; content?: unknown; offset?: number; links?: { offset?: number }; httpStatus?: number }) => {
+  return pages.flatMap((page: { url?: unknown; content?: unknown; offset?: number; links?: { offset?: number }; httpStatus?: number; sectionContext?: unknown }) => {
     if (typeof page.url !== "string" || !/^https?:\/\/[^\s<>]+$/u.test(page.url) || typeof page.content !== "string" || (page.httpStatus ?? 200) >= 400) return [];
     try { new URL(page.url); } catch { return []; }
     const end = typeof page.links?.offset === "number" ? Math.max(0, page.links.offset - (page.offset ?? 0)) : undefined;
     const body = page.content.slice(0, end).split(/(?:^|\n)Source links \(/u)[0];
     // The first line in an offset read may begin halfway through a qualified claim.
-    const passage = ((page.offset ?? 0) > 0 ? body.replace(/^[\s\S]*?(?:[.!?]\s+|$)/u, "") : body).trim();
-    return passage ? [{ source: page.url, passage: passage.slice(0, 3000) }] : [];
+    const passage = (wholeStatements && (page.offset ?? 0) > 0 ? body.replace(/^[\s\S]*?(?:[.!?]\s+|$)/u, "") : body).trim();
+    const sectionContext = Array.isArray(page.sectionContext) ? page.sectionContext.filter((heading): heading is string => typeof heading === "string" && !!heading.trim()) : [];
+    return passage ? [{ source: page.url, passage: passage.slice(0, 3000), ...(sectionContext.length ? { sectionContext } : {}) }] : [];
   });
 }
 
@@ -168,9 +169,26 @@ export function checkpointAnswer(pages: CheckpointPage[], request: string, items
     if (!page || used.has(sourceKey(page.source)) || quote.length < 12 || quote.split(/\s+/u).length > 25 || !/[.!]$/u.test(quote)) continue;
     const item = items.find(candidate => candidate.id === finding.item);
     if (items.length ? !item : finding.item !== 0) continue;
-    const sentences = page.passage.replace(/\s+/gu, " ").split(/(?<=[.!?])\s+/u);
-    if (!sentences.includes(quote.replace(/\s+/gu, " "))) continue;
-    lines.push(`${item ? item.text + " " : ""}“${quote}” (${page.source})`);
+    const normalize = (text: string) => text.replace(/\s+/gu, " ").trim();
+    const text = normalize(page.passage), selected = normalize(quote);
+    if (!text.split(/(?<=[.!?])\s+/u).includes(selected)) continue;
+    // A punctuated section label can still govern the following sentence.
+    // Carry visible headings as well as the browser's section breadcrumb.
+    // Explicit conditions in preceding prose require the ordinary synthesis.
+    const at = text.indexOf(selected);
+    let lineStart = 0, heading = "";
+    for (const raw of page.passage.trim().split(/\r?\n/u)) {
+      const line = normalize(raw);
+      if (!line) continue;
+      lineStart += line.length + 1;
+      if (at < lineStart) break;
+      if (/\b(?:if|unless|only (?:when|during|under|for)|subject to|conditional on|assuming|hypothetical|proposed|superseded|withdrawn|incorrect to|does not apply)\b/iu.test(line)) { heading = line; break; }
+      const title = /^\s*(?:-\s*heading\s+"([^"]+)"|#{1,6}\s+(.+)|([^:]{1,200}):$)/u.exec(line);
+      if (title) heading = title[1] ?? title[2] ?? title[3];
+    }
+    const scope = [...new Set([...(page.sectionContext ?? []), ...(heading ? [heading] : [])])].join(" / ");
+    if (scope && (scope + " " + quote).split(/\s+/u).length > 25) continue;
+    lines.push(`${item ? item.text + " " : ""}${scope ? `In the source context “${scope}”: ` : ""}“${quote}” (${page.source})`);
     used.add(sourceKey(page.source));
     if (item) coveredItems.add(item.id);
   }
@@ -181,6 +199,64 @@ export function checkpointAnswer(pages: CheckpointPage[], request: string, items
   }
   return [...lines, gaps.size ? `Unresolved when research stopped:\n${[...gaps].map(gap => "- " + gap).join("\n")}` :
     "Research stopped before I could verify the rest of the request. Only the findings above were established."].join("\n\n");
+}
+
+/** Keep emergency evidence in receipt order, including later versions of one
+ * URL. The checkpoint marks which reads were already available to its selector. */
+export class ResearchFallbackEvidence {
+  private sequence = 0;
+  private basis = 0;
+  private reads: Array<{ sequence: number; packet: ResearchPacket; candidate?: CheckpointPage }> = [];
+
+  observe(tool: string, output: string): CheckpointPage[] {
+    const pages = checkpointSources(tool, output);
+    for (const page of checkpointSources(tool, output, false)) {
+      const previous = this.reads.filter(read => read.packet.source === page.source).at(-1)?.packet;
+      if (previous?.passage === page.passage && JSON.stringify(previous.sectionContext) === JSON.stringify(page.sectionContext)) continue;
+      this.reads.push({ sequence: ++this.sequence, packet: { tool, ...page }, candidate: pages.find(candidate => candidate.source === page.source && page.passage.includes(candidate.passage)) });
+    }
+    if (this.reads.length > 128) this.reads.splice(0, this.reads.length - 128);
+    return pages;
+  }
+
+  packets(): ResearchPacket[] { return this.reads.map(read => read.packet); }
+  candidates(): CheckpointPage[] { return this.reads.flatMap(read => read.candidate ? [read.candidate] : []); }
+
+  report(request: string, reason: string): string | undefined {
+    const packets = this.packets(), ranked = evidenceReport(packets, request, reason);
+    if (ranked || !packets.length) return ranked;
+    const recent = [...new Map(packets.map(packet => [sourceKey(packet.source), packet])).values()].slice(-12);
+    return [`I could not finish writing the answer: ${reason}. These short source excerpts were retrieved. The requested findings remain unresolved.`,
+      ...recent.map(packet => `“${packet.passage.split(/\s+/u).slice(0, 25).join(" ")}” (${packet.source})`)].join("\n\n");
+  }
+
+  markCheckpoint(): void { this.basis = this.sequence; }
+
+  delivery(checkpoint: string, request: string): string {
+    const later = this.reads.filter(read => read.sequence > this.basis).map(read => read.packet);
+    if (!later.length) return checkpoint;
+    const reread = new Set(later.map(packet => sourceKey(packet.source)));
+    const [findings, gaps] = checkpoint.split(/\n\n(?=Unresolved when research stopped:|Research stopped before)/u);
+    const earlier = findings.split("\n\n").filter(line => {
+      const source = /\((https?:\/\/.+)\)$/u.exec(line)?.[1];
+      return source && !reread.has(sourceKey(source));
+    });
+    // An older value cannot stand for a reread document. Quote the latest
+    // returned text from each URL and qualify even cross-document conflicts.
+    const latest = [...new Map(later.map(packet => [sourceKey(packet.source), packet])).values()].reverse();
+    const reports = latest.slice(0, 30).map(packet => {
+      const excerpt = sourceExcerpts([packet], request, 1)[0]?.[1].excerpt ?? packet.passage.split(/\s+/u).slice(0, 25).join(" ");
+      const scope = packet.sectionContext?.join(" / ");
+      if (scope) {
+        const statement = [...scope.split(/\s+/u), "—", ...excerpt.split(/\s+/u)];
+        return `“${statement.slice(0, 25).join(" ")}${statement.length > 25 ? " …" : ""}” (${packet.source})`;
+      }
+      return `“${excerpt}” (${packet.source})`;
+    });
+    return ["The following source statements are provisional. Later reads may qualify the earlier findings. I could not establish which statements still apply before research stopped.",
+      ...(earlier.length ? ["Earlier sources reported", ...earlier] : []), "Later sources reported", ...reports,
+      gaps?.startsWith("Unresolved when research stopped:") ? gaps : "Other requested details remain unresolved."].join("\n\n");
+  }
 }
 
 /** What an investigation found, as a report, for when its answer could not be
