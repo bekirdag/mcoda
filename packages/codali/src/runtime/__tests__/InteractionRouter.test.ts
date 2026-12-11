@@ -2692,7 +2692,7 @@ test("when the turn's own time limit cuts into a tool call, the evidence gathere
   t.mock.method(DocdexClient.prototype, "waitForIndex", async () => ({ num_docs: 1 }));
   let searches = 0;
   t.mock.method(DocdexClient.prototype, "webResearch", async (...args: unknown[]) => {
-    if (++searches === 1) return { pages: [{ url: "https://regulator.example/orders/14", content: "Emergency order 14 capped production at 38 aircraft a month from 4 March 2026 until the audit closes." }] };
+    if (++searches === 1) return { pages: [{ url: "https://regulator.example/orders/14", content: "Emergency order 14 capped production at 38 aircraft a month from 4 March 2026 as recorded by https://regulator.example/unopened." }] };
     // The second search hangs past the turn's limit (a stuck site, a dead network).
     const signal = (args.find(arg => arg && typeof arg === "object" && "signal" in (arg as object)) as { signal?: AbortSignal } | undefined)?.signal;
     return new Promise((_, reject) => { const timer = setTimeout(() => reject(new Error("search never answered")), 60_000); timer.unref(); signal?.addEventListener("abort", () => { clearTimeout(timer); reject(new Error("aborted")); }, { once: true }); });
@@ -2708,6 +2708,8 @@ test("when the turn's own time limit cuts into a tool call, the evidence gathere
   // On a slow host the guard may abort the in-flight request first; both are the time limit.
   assert.match(answer.content, /^I could not finish writing the answer: (the time limit for this answer was reached|the model did not return it before the time limit)/);
   assert.match(answer.content, /capped production at 38 aircraft a month from 4 March 2026/);
+  assert.ok(answer.content.includes("https://regulator.example/unopened (link not opened in this session)"));
+  assert.ok(answer.content.includes("https://regulator.example/orders/14\n"));
   assert.equal(events.find(event => event.type === "research_evidence_delivered")!.data.reason, "turn_time_limit");
 });
 
@@ -2955,4 +2957,42 @@ test("an interrupted browser intent is qualified on first and subsequent resume"
   const first = await run(1), second = await run(2);
   assert.equal(first, second);
   assert.ok(first.includes(interrupted + " (link not opened in this session)"));
+});
+
+test("final research presentation repair qualifies new narrative URLs and preserves JSON identifiers and numbers", async t => {
+  const config = structuredClone(base);
+  config.interaction = { strategy: "adaptive", experiments: { researchAudit: false }, maxModelCalls: 10, maxTotalTokens: 120000 };
+  const read = "https://survey.example/record", missing = "https://survey.example/unseen";
+  t.mock.method(DocdexClient.prototype, "initialize", async () => ({ repoId: "fixture" }));
+  t.mock.method(DocdexClient.prototype, "waitForIndex", async () => ({ num_docs: 1 }));
+  t.mock.method(DocdexClient.prototype, "webResearch", async () => ({ pages: [{ url: read, content: "The station survey covers the western entrance to the sheltered harbour." }] }));
+  let calls = 0, formatted = false;
+  const { controller } = await fixture(t, { name: "fixture", supportsToolCalls: true, generate: async req => {
+    if (req.messages[0].content.includes("Repair only the final answer")) {
+      formatted = true;
+      return reply('{"id":9007199254740993,"document":"' + read + '","note":"Another record is ' + missing + '."}');
+    }
+    if (calls++ === 0) return { ...reply(""), toolCalls: [{ id: "survey", name: "codali", args: { name: "docdex_web_research", args: { query: "station survey" } } }] };
+    return reply("The survey covers the western entrance (" + read + ").");
+  } }, config, undefined, true, { allowWeb: true });
+  const { content } = await controller.interact("Research the survey. Return only JSON with the document, an integer ID and a narrative note.");
+  assert.ok(formatted);
+  assert.equal(content, '{"id":9007199254740993,"document":"' + read + '","note":"Another record is ' + missing + ' (link not opened in this session)."}');
+});
+
+test("failed-only research still qualifies an unsupported citation at delivery", async t => {
+  const url = "https://survey.example/unseen";
+  const config = structuredClone(base);
+  config.interaction = { strategy: "adaptive", maxModelCalls: 10, maxTotalTokens: 120000 };
+  t.mock.method(DocdexClient.prototype, "initialize", async () => ({ repoId: "fixture" }));
+  t.mock.method(DocdexClient.prototype, "waitForIndex", async () => ({ num_docs: 1 }));
+  t.mock.method(DocdexClient.prototype, "webResearch", async () => { throw new Error("Fixture retrieval failed"); });
+  let calls = 0;
+  const { controller, events } = await fixture(t, { name: "fixture", supportsToolCalls: true, generate: async () => {
+    if (calls++ === 0) return { ...reply(""), toolCalls: [{ id: "search", name: "codali", args: { name: "docdex_web_research", args: { query: "station survey" } } }] };
+    return reply("The survey is listed at " + url + ".");
+  } }, config, undefined, true, { allowWeb: true });
+  const { content } = await controller.interact("Research the station survey.");
+  assert.ok(events.some(e => e.type === "tool_receipt" && (e.data.receipt as {status:string}).status === "failed"));
+  assert.equal(content, "The survey is listed at " + url + " (link not opened in this session).");
 });

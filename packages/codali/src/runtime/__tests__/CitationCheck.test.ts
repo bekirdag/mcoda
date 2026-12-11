@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { CitationProvenance, checkCitations, linkKey } from "../CitationCheck.js";
+import { CitationProvenance, checkCitationDelivery, checkCitations, linkKey } from "../CitationCheck.js";
 
 const minutes = "https://harbour.example/work/board-minutes";
 const retyped = "https://harbour.example/work/board/minutes";
@@ -132,5 +132,18 @@ test("legacy web context distinguishes received page content from a generated di
   const receipts = { tool: "docdex_web_research", args: {}, status: "success", output: JSON.stringify({ web_context: [
     { url: minutes, content: quote }, { url: other, ai_digested_content: quote },
   ] }) };
-  assert.deepEqual(checkCitations(minutes + "\\n" + other, session(receipts)).unretrieved, [other]);
+  assert.deepEqual(checkCitations(minutes + "\n" + other, session(receipts)).unretrieved, [other]);
+});
+
+test("structured delivery preserves supported URL identifiers and refuses to rewrite an unsupported identifier or key", () => {
+  const state = session(opened(minutes, quote, {}, other));
+  const document = '{"source":"' + other + '","n":9007199254740993}';
+  assert.equal(checkCitationDelivery(document, state, "json").answer, document);
+  for (const input of ['{"id":"' + retyped + '"}', '{"' + retyped + '":true}', '["' + retyped + '"]']) {
+    assert.throws(() => checkCitationDelivery(input, state, "json"), /unopened URL in a structured identifier/);
+  }
+  const text = "See [new record](" + retyped + ").";
+  const once = checkCitationDelivery(text, state, "text").answer;
+  assert.equal(once, "See [new record](" + retyped + ")" + NOTE + ".");
+  assert.equal(checkCitationDelivery(once, state, "text").answer, once);
 });

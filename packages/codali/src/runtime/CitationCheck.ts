@@ -82,6 +82,7 @@ interface ReadPage { url: string; passages: Set<string> }
 
 /** The receipt is also persisted by the controller and replayed on continuation. */
 export class CitationProvenance {
+  attempted = false;
   readonly pages = new Map<string, ReadPage>();
   readonly mentioned = new Set<string>();
   readonly failed = new Set<string>();
@@ -90,6 +91,7 @@ export class CitationProvenance {
 
   observe({ tool, args, status, output }: Receipt): void {
     if (!["browser_open", "browser_read", "docdex_web_research"].includes(tool) || status === "pending") return;
+    this.attempted = true;
     const requested = tool === "browser_open" ? fields(args).url : undefined;
     let data: Fields = {};
     if (status === "success" && output) {
@@ -160,7 +162,7 @@ const containsPassage = (text: string, passage: string): boolean => {
   return false;
 };
 
-export function checkCitations(answer: string, evidence: CitationProvenance): CitationCheckResult {
+export function checkCitations(answer: string, evidence: CitationProvenance, preserveDestinations = false): CitationCheckResult {
   const unretrieved: string[] = [], repaired: CitationCheckResult["repaired"] = [];
   const candidates = new Map<string, Set<string>>();
   for (const key of new Set([...evidence.mentioned, ...evidence.pages.keys(), ...evidence.failed, ...evidence.aliases.keys()])) {
@@ -176,8 +178,9 @@ export function checkCitations(answer: string, evidence: CitationProvenance): Ci
     if (evidence.pages.has(key)) { marked += whole; continue; }
     const alias = evidence.aliases.get(key);
     let target = alias?.size === 1 && (!evidence.failed.has(key) || evidence.redirected.has(key)) ? evidence.pages.get([...alias][0]) : undefined;
+    if (target && preserveDestinations) { marked += whole; continue; }
     // A real fragment cannot safely be transferred to a retyped address.
-    if (!target && !alias && !url.includes("#") && httpUrl(key) && !evidence.failed.has(key) && !evidence.mentioned.has(key)) {
+    if (!preserveDestinations && !target && !alias && !url.includes("#") && httpUrl(key) && !evidence.failed.has(key) && !evidence.mentioned.has(key)) {
       const twins = candidates.get(pathShape(key));
       const candidate = twins?.size === 1 ? evidence.pages.get([...twins][0]) : undefined;
       const passage = candidate && citedPassage(before);
@@ -201,6 +204,34 @@ export function checkCitations(answer: string, evidence: CitationProvenance): Ci
   }
   marked += answer.slice(cursor);
   return { answer: marked, unretrieved, repaired };
+}
+
+/** Keep structured identifiers and the original spelling of unrelated JSON
+ * values, including integers outside the JavaScript safe range. */
+export function checkCitationDelivery(answer: string, evidence: CitationProvenance, format: "json" | "text"): CitationCheckResult {
+  const fail = (): never => { throw new Error("The research answer contains an unopened URL in a structured identifier. A retrieval qualification cannot be added there without changing the requested data."); };
+  let json = format === "json";
+  if (!json && /^\s*[[{]/.test(answer)) {
+    try { JSON.parse(answer); json = true; } catch { /* Prose and Markdown can begin with a bracket. */ }
+  }
+  if (!json) {
+    if (/^\s*\x60\x60\x60[^\n]*\n[\s\S]*\n\x60\x60\x60\s*$/.test(answer)) {
+      const checked = checkCitations(answer, evidence, true);
+      if (checked.unretrieved.length) fail();
+      return checked;
+    }
+    return checkCitations(answer, evidence);
+  }
+  const unretrieved = new Set<string>();
+  const marked = answer.replace(/"(?:\\.|[^"\\])*"/g, (raw: string, index: number) => {
+    const value: string = JSON.parse(raw);
+    const checked = checkCitations(value, evidence, true);
+    if (!checked.unretrieved.length) return raw;
+    if (/^https?:\/\/\S+$/i.test(value.trim()) || /^\s*:/.test(answer.slice(index + raw.length))) fail();
+    for (const url of checked.unretrieved) unretrieved.add(url);
+    return checked.answer === value ? raw : JSON.stringify(checked.answer);
+  });
+  return { answer: marked, unretrieved: [...unretrieved], repaired: [] };
 }
 
 /** Legacy exact-key API for callers that already have a set of documents read. */

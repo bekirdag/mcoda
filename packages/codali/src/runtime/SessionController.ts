@@ -10,7 +10,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { answerTestBundle, finalCodeRerun, unmatchedExecutedCode, type ExecutedAnswerCode, type TestRun } from "./AnswerVerification.js";
 import { betterHeld, definesCode, draftBeforeFailedCheck, firstDifference, heldCodeAnswer, languageOfPath, moduleBlocks, programRerun, requestAsksForCode, testRunNote, testRunSources, type ExecutedProgram, type HeldCode, type TestRunCounts } from "./CodeDeliverable.js";
 import { checkpointAnswer, checkpointSources, evidenceOutsideTranscript, evidenceReport, openResearchPoints, postDraftFindings, researchPacket, sameSearch, selectResearchEvidence, type ResearchPacket } from "./ResearchEvidence.js";
-import { checkCitations, CitationProvenance, linkKey, linksIn, markUnretrievedLinks } from "./CitationCheck.js";
+import { checkCitationDelivery, CitationProvenance, linkKey, linksIn, markUnretrievedLinks } from "./CitationCheck.js";
 import { ledgerGuidance, openItems, readPageKeys, requestedItems, researchLedger, unreadCitations, type ResearchAttempt } from "./ResearchEvidence.js";
 import { retainRootCoverage } from "./PlanCoverage.js";
 import { SessionStore } from "../session/SessionStore.js";
@@ -2365,6 +2365,7 @@ export class SessionController {
         maxModelCalls: settings.maxModelCalls, maxOutputTokens: settings.maxOutputTokens,
         maxSteps: settings.maxInspectionSteps, maxToolCalls: settings.maxInspectionSteps * 2, timeoutMs: settings.timeoutMs };
       this.turnFallback = undefined; this.turnProgress = undefined;
+      this.turnCitations = this.continuation?.citations ?? new CitationProvenance();
       if (!this.options.continuous) timer = setTimeout(() => abort.abort(Object.assign(new Error(phase === "routing"
         ? "Understanding this request took too long. Please try again."
         : "This answer reached its time limit. Your request and partial results were saved; inspect /usage before retrying."), { turnTimeLimit: true })), settings.timeoutMs);
@@ -2542,6 +2543,16 @@ export class SessionController {
         await this.emit("interaction_output_checked", { mode: decision.mode, contract, violations: remaining, answerHash: hash(repaired.message.content), repaired: true });
         if (repaired.toolCalls?.length || remaining.length) throw new Error(`The answer still did not meet your output requirements after one repair. Both drafts were saved. ${remaining.join("; ")}`);
         content = repaired.message.content;
+      }
+      // All research deliveries, including recovered checkpoints and emergency
+      // reports, reach this gate after the last model or presentation rewrite.
+      if (decision.mode !== "execute" && this.turnCitations.attempted) {
+        const checked = checkCitationDelivery(content, this.turnCitations, contract.format);
+        if (checked.answer !== content && validateInteractionOutput(checked.answer, contract).length) {
+          throw new Error("The research citations require retrieval qualifications that do not fit the requested output constraints.");
+        }
+        await this.emit("citation_check", { links: linksIn(content).length, unretrieved: checked.unretrieved.length, repaired: checked.repaired.length }, false);
+        content = checked.answer;
       }
       this.conversation.push({ role: "assistant", content });
       await this.emit("interaction_result", { interactionId: this.interactionId, content, completed, answerDelivered: true, goalCompleted: completed, validationScope: "presentation", mode: decision.mode, elapsedMs: Date.now() - started, turnUsage: this.turnUsage() });
@@ -2920,8 +2931,7 @@ export class SessionController {
     const readKeys = new Set<string>();
     const ledgerFor = (answer?: string) => researchLedger(requested, { answer, packets: researchEvidence, attempts: researchAttempts, readKeys, request: prompt });
     const calculationEvidence: Array<{ tool: string; args: unknown; result: string }> = [];
-    const citations = this.continuation?.citations ?? new CitationProvenance();
-    this.turnCitations = citations;
+    const citations = this.turnCitations!;
     const retrievedLinks = citations.mentioned;
     // Long reasoned answers have no source passages or receipts to audit against,
     // so the failures left are contradictions inside the answer itself.
@@ -3244,20 +3254,17 @@ export class SessionController {
       }
       return text === decision.reply ? decision : { ...decision, reply: text };
     };
-    const citationCheck = async (decision: InteractionDecision): Promise<InteractionDecision> => {
-      const result = checkCitations(decision.reply, citations);
-      await this.emit("citation_check", { links: linksIn(decision.reply).length, unretrieved: result.unretrieved.length, repaired: result.repaired.length }, false);
-      const reply = result.answer;
+    const recordResearchCoverage = async (decision: InteractionDecision): Promise<InteractionDecision> => {
       // The item ledger is recorded for diagnosis only. A list of "points this
       // answer does not settle" was once appended from it; it contradicted the
       // answer body or named fragments of the instructions (cycles 9-10: 0 of
       // 18 bullets were a real open point), so the answer's own words stand.
-      if (requested.length && researchEvidence.length && decision.output?.format !== "json" && !/^\s*[{[]/.test(reply)) {
+      if (requested.length && researchEvidence.length && decision.output?.format !== "json" && !/^\s*[{[]/.test(decision.reply)) {
         const ledger = ledgerFor(decision.reply);
         const count = (state: string) => ledger.filter(entry => entry.state === state).length;
         await this.emit("research_item_coverage", { items: ledger.length, answered: count("answered"), unsupported: count("unsupported"), admitted: count("admitted"), absent: count("absent") }, false);
       }
-      return reply === decision.reply ? decision : { ...decision, reply };
+      return decision;
     };
     /** Thinking aloud left in a long delivered answer ("… wait — 40 TB = …").
      * An audit that ran on the answer was shown the passages and rewrote them in
@@ -3369,11 +3376,11 @@ export class SessionController {
       if (decision.mode !== "answer") return decision;
       if (!researchEvidence.length) {
         const audited = await consistencyAudit(decision);
-        return citations.failed.size ? citationCheck(audited) : audited;
+        return citations.failed.size ? recordResearchCoverage(audited) : audited;
       }
       if (experiments?.researchAudit === false) {
         await this.emit("research_answer_audit_skipped", { reason: "experiment_off", sourcePackets: researchEvidence.length }, false);
-        return citationCheck(decision);
+        return recordResearchCoverage(decision);
       }
       this.inspectionAnswerReserve = 0;
       await this.emit("interaction_progress", { message: "Checking the answer against the retrieved source passages" }, false);
@@ -3388,7 +3395,7 @@ export class SessionController {
       const auditRequest: ProviderRequest = { messages: auditMessages, toolChoice: "none", maxTokens: limits.maxOutputTokens, temperature: 0, signal };
       if (!auditBudget(auditRequest)) {
         await this.emit("research_answer_audit_skipped", { reason: "remaining_shared_budget", sourcePackets: researchEvidence.length }, false);
-        return citationCheck(decision);
+        return recordResearchCoverage(decision);
       }
       // The audit runs in whatever time is left before delivery, bounded by it,
       // rather than being skipped when that is less than 1.5 times the slowest
@@ -3399,20 +3406,20 @@ export class SessionController {
       const usualMs = Math.max(this.longestModelMs * 1.5, 60_000), auditWindowMs = this.optionalPassWindowMs();
       if (auditWindowMs >= RESEARCH_AUDIT_MIN_MS && auditWindowMs < usualMs) await this.emit("research_answer_audit_bounded", { windowMs: Math.round(auditWindowMs), usualMs: Math.round(usualMs) }, false);
       const audited = await optionalPass("research_answer_audit", auditRequest, undefined, RESEARCH_AUDIT_MIN_MS);
-      if (!audited) return citationCheck(decision);
+      if (!audited) return recordResearchCoverage(decision);
       // Edits keep the rest of the draft by construction; a full rewrite must
       // keep its length, sections, retrieved links and a finished ending.
       const outcome = reviseFrom(decision.reply, audited, { ...(lengthLimit ? {} : { minRatio: 0.6 }), prose: decision.output?.format !== "json", countLink: url => retrievedLinks.has(linkKey(url)) });
       const brokeJson = outcome.text !== undefined && outcome.mode === "edits" && /^\s*[{[]/.test(decision.reply) && (() => { try { JSON.parse(decision.reply); } catch { return false; } try { JSON.parse(outcome.text!); return false; } catch { return true; } })();
       if (outcome.text === undefined || brokeJson) {
         await this.emit("research_answer_audit_rejected", { reason: outcome.defect ?? "invalid_json", mode: outcome.mode, draftSha256: hash(decision.reply), draftChars: decision.reply.length, answerChars: audited.message.content.length }, false);
-        return citationCheck(decision);
+        return recordResearchCoverage(decision);
       }
       for (const item of researchResidue) selfCorrectionsShown.add(item.passage);
       await this.emit("research_answer_audit", { sourcePackets: researchEvidence.length, reviewPasses: 1, counterevidenceLookups: 0, mode: outcome.mode, changed: outcome.text !== decision.reply,
         ...(outcome.mode === "edits" ? { edits: outcome.applied.length, skippedEdits: outcome.skipped.length } : {}),
         draftSha256: createHash("sha256").update(decision.reply).digest("hex"), answerSha256: createHash("sha256").update(outcome.text).digest("hex"), scope: "model_evidence_review_not_independent_fact_check" }, false);
-      return citationCheck({ ...decision, reply: outcome.text });
+      return recordResearchCoverage({ ...decision, reply: outcome.text });
     };
     const execute = (name: string, args: unknown) => registry.execute(name, args, { workspaceRoot: this.workspaceRoot, signal, allowedWritePaths: [],
       beforeTool: (tool, input) => this.beforeTool(tool, input), afterTool: (tool, input, outcome) => this.afterTool(tool, input, outcome),
@@ -3460,7 +3467,7 @@ export class SessionController {
     };
     const deliverCheckpoint = async (reply: string, reason: string): Promise<InteractionDecision> => {
       await this.emit("research_checkpoint_delivered", { reason, chars: reply.length }, false);
-      return citationCheck({ mode: "answer", reply, prepared: "", tools: "none", output: unconstrainedOutput() });
+      return recordResearchCoverage({ mode: "answer", reply, prepared: "", tools: "none", output: unconstrainedOutput() });
     };
     // Continuing an interrupted turn: start from what it had already gathered.
     const continued = this.continuation; this.continuation = undefined;
@@ -3490,10 +3497,10 @@ export class SessionController {
     };
     const checkpointOnFailure = async (reason: string, finalizing: boolean): Promise<InteractionDecision | undefined> => {
       if (!checkpoint) return undefined;
-      return heldDraft ? citationCheck(await heldDelivery({ reason, finalizing })) : deliverCheckpoint(checkpoint, reason);
+      return heldDraft ? recordResearchCoverage(await heldDelivery({ reason, finalizing })) : deliverCheckpoint(checkpoint, reason);
     };
     this.turnFallback = async (reason: string) => {
-      if (heldDraft) return citationCheck(await heldDelivery({ reason }));
+      if (heldDraft) return recordResearchCoverage(await heldDelivery({ reason }));
       if (checkpoint) return deliverCheckpoint(checkpoint, reason);
       const report = emergencyReport("the time limit for this answer was reached before it was written");
       if (!report) return deliverHeldCode(reason, false, "the time limit for this answer was reached before it was written");
@@ -3789,7 +3796,7 @@ export class SessionController {
         const budgetExhausted = error instanceof ModelBudgetError && experiments?.researchMidRunDraft === false && researchEvidence.length > 0;
         if (!guard?.aborted && !outage && !budgetExhausted) throw error;
         const cause = budgetExhausted ? "model_budget_exhausted" : guard?.aborted ? "time_limit" : error instanceof ModelServiceError ? `${error.code}_${error.status}` : "transport_unavailable";
-        if (heldDraft) return citationCheck(await heldDelivery({ reason: cause, finalizing: budgeted.finalizing }));
+        if (heldDraft) return recordResearchCoverage(await heldDelivery({ reason: cause, finalizing: budgeted.finalizing }));
         if (checkpoint) return deliverCheckpoint(checkpoint, cause);
         const report = emergencyReport(budgetExhausted ? "the model budget was exhausted" : guard?.aborted ? "the model did not return it before the time limit" : `the model service was unavailable (${cause.replace(/_/g, " ")})`);
         if (!report) {
@@ -3869,7 +3876,7 @@ export class SessionController {
       }
       if (budgeted.finalizing && (calls.length !== 1 || !["start_work", "final_answer"].includes(calls[0].name))) {
         if (++finalViolations > 2 || this.turnUsage().modelCalls >= limits.maxModelCalls) {
-          if (heldDraft) return citationCheck(await heldDelivery({ reason: "inspection_closed", finalizing: true }));
+          if (heldDraft) return recordResearchCoverage(await heldDelivery({ reason: "inspection_closed", finalizing: true }));
           if (checkpoint) return deliverCheckpoint(checkpoint, "inspection_closed");
           const held = await deliverHeldCode("inspection_closed", true, "the model kept calling tools after inspection ended instead of writing it");
           if (held) return held;
