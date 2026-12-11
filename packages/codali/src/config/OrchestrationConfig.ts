@@ -96,11 +96,19 @@ export interface ExperimentSwitches {
    * is delivered, with no check, audit or thinking-aloud clean-up. An answer
    * cut at an output limit is completed in every setting. */
   postDraft?: "full" | "single" | "none";
-  /** Research turns: write and hold a draft part-way through. Default true. */
+  /** Research turns: write and hold a draft part-way through. Default true.
+   * Off: if the final answer then cannot be written (service failure, time
+   * limit), what is delivered is the list of pages read with one excerpt each,
+   * marked as evidence and not an answer. */
   researchMidRunDraft?: boolean;
-  /** Research turns: remind the model each step of the sources and requested items. Default true. */
+  /** Research turns: add to each step the list of sources consulted, the
+   * progress note and its advice, and the state of the requested items.
+   * Default true. Off: only passages read earlier whose text is no longer in
+   * the conversation are still carried. The push for requested items an answer
+   * leaves out is not part of this switch. */
   researchStepDigest?: boolean;
-  /** Research turns: audit the answer against the retrieved passages. Default true. */
+  /** Research turns: audit the answer against the retrieved passages. Default
+   * true. Off: the answer's citations are still checked against the pages opened. */
   researchAudit?: boolean;
   /** Research turns: keep an opened page open for targeted reads and show the links it offers. Default false. */
   researchNavigation?: boolean;
