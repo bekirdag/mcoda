@@ -1,4 +1,5 @@
 import test from "node:test";
+import { createHash } from "node:crypto";
 import assert from "node:assert/strict";
 import { promises as fs } from "node:fs";
 import os from "node:os";
@@ -520,7 +521,7 @@ test("design arm selection survives source evidence, qualitative prose, code exa
   for (const format of ["prose", "code-example", "json"] as const) for (const mode of ["none", "single"] as const) {
     const old = format === "json" ? '"archivePolicy":"online"' : "Archive policy is online.";
     const next = format === "json" ? '"archivePolicy":"offline"' : rule;
-    const initial = format === "json" ? '{' + old + ',"approved":true}' : old + (format === "code-example" ? "\n\n```js\nexport function close() { return true; }\n```" : "\n\nWait — let me recompute the order.");
+    const initial = format === "json" ? '{' + old + ',"approved":true}' : old + "\nReference: [manual](https://archive.example/unseen)." + (format === "code-example" ? "\n\n```js\nexport function close() { return true; }\n```" : "\n\nWait — let me recompute the order.");
     const cfg = configWith({ postDraft: mode });
     let drafted = false, solves = 0, checks = 0, audits = 0;
     const before = searches;
@@ -536,6 +537,10 @@ test("design arm selection survives source evidence, qualitative prose, code exa
       return reply(initial);
     } }, cfg, true);
     assert.equal((await controller.interact(question + (format === "json" ? " Return JSON only." : ""))).content, mode === "single" ? initial.replace(old, next) : initial, format + mode);
+    const delivered = mode === "single" ? initial.replace(old, next) : initial;
+    const sha = (value: string) => createHash("sha256").update(value).digest("hex");
+    assert.deepEqual(events.find(e => e.type === "design_answer_delivered")?.data, { arm: mode, draftSha256: sha(initial), answerSha256: sha(delivered) });
+    if (format !== "json") assert.ok(events.some(e => e.type === "citation_check" && Number(e.data.unretrieved) > 0));
     assert.equal(searches - before, 1);
     assert.ok(events.some(event => event.type === "research_evidence"));
     assert.deepEqual([solves, checks, audits], mode === "single" ? [1, 2, 1] : [0, 0, 0]);
@@ -571,4 +576,25 @@ test("the initial check can identify a downstream field missing from the blind s
   const { controller, events } = await fixture(t, script.provider, configWith({ postDraft: "single" }));
   assert.equal((await controller.interact(prompt)).content, initial);
   assert.equal(events.find(e => e.type === "consistency_answer_audit_rejected")?.data.reason, "unchecked_dependency");
+});
+
+test("a bounded design keeps the deliverable draft and fails explicitly when neither answer fits", async t => {
+  const first = "Mode is off.", rule = "Mode is awaiting supervisor approval.";
+  for (const [arm, limit] of [["none", 3], ["single", 3], ["none", 2], ["single", 2]] as const) {
+    let drafts = 0, repairs = 0;
+    const { controller, events } = await fixture(t, { name: "fixture", supportsToolCalls: true, generate: async request => {
+      const system = request.messages[0].content;
+      if (system.startsWith("Solve the quantitative core")) return reply(JSON.stringify({ inputs: [], quantities: [], readbacks: [rule] }));
+      if (system.includes("Internal consistency audit")) return reply(edits([first, rule]));
+      if (system.startsWith("Check the draft's arithmetic")) return reply(JSON.stringify({ figures: [], conflicts: [], readbacks: [first], editChecks: reviewed([rule], rule) }));
+      if (system.includes("presentation violations")) { repairs++; return reply("Other answer."); }
+      drafts++;
+      return { ...reply(""), toolCalls: [{ id: "finish", name: "codali", args: { name: "final_answer", args: { text: first, output: { format: "text", requiredKeys: [], minWords: null, maxWords: limit } } } }] };
+    } }, configWith({ postDraft: arm }));
+    const pending = controller.interact("Design the handoff. " + rule);
+    if (limit === 3) assert.equal((await pending).content, first);
+    else { await assert.rejects(pending, /No completed design answer meets/); assert.ok(events.some(e => e.type === "design_delivery_failed")); }
+    if (arm === "single") assert.ok(events.some(e => e.type === "consistency_answer_audit_rejected" && e.data.reason === "revision_output_contract"));
+    assert.deepEqual([drafts, repairs], [1, 0]);
+  }
 });
