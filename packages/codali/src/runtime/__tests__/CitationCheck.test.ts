@@ -127,3 +127,10 @@ test("operators and generic template text cannot identify a retyped document", (
   }
   assert.equal(checkCitations('“' + measured + '” (' + retyped + ").", session(opened(minutes, measured))).repaired.length, 1);
 });
+
+test("legacy web context distinguishes received page content from a generated digest", () => {
+  const receipts = { tool: "docdex_web_research", args: {}, status: "success", output: JSON.stringify({ web_context: [
+    { url: minutes, content: quote }, { url: other, ai_digested_content: quote },
+  ] }) };
+  assert.deepEqual(checkCitations(minutes + "\\n" + other, session(receipts)).unretrieved, [other]);
+});

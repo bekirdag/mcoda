@@ -126,7 +126,7 @@ test("research evidence selection includes the passages of the pages the draft c
     passage: `Northern crossing ferry timetable: winter sailings changes, bulletin ${index}. ${"Northern crossing ferry timetable winter sailings. ".repeat(8)}` }));
   const cited: ResearchPacket = { source: "https://transport.example.gov/decisions/crossing", tool: "browser_open",
     passage: "The board extended the present arrangement for a further three months pending pier repairs." };
-  const draft = "The northern crossing keeps its sailings for a further three months ([transport board](https://www.transport.example.gov/decisions/crossing/)).";
+  const draft = "The northern crossing keeps its sailings for a further three months ([transport board](https://transport.example.gov/decisions/%63rossing#arrangement)).";
   const selected = selectResearchEvidence([...filler, cited], "What changes to the ferry timetable this winter?", draft, 3000);
   assert.ok(selected.includes(cited));
 });

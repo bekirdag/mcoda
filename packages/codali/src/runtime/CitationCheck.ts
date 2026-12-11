@@ -97,7 +97,9 @@ export class CitationProvenance {
       try { data = fields(JSON.parse(output)); } catch { /* A malformed receipt cannot establish a document. */ }
     }
     if (tool === "docdex_web_research") {
-      if (Array.isArray(data.pages)) for (const item of data.pages) this.recordPage(fields(item));
+      for (const collection of [data.pages, data.web_context]) {
+        if (Array.isArray(collection)) for (const item of collection) this.recordPage(fields(item));
+      }
       return;
     }
     // A missed keyword in a saved snapshot is not an unsuccessful navigation.
