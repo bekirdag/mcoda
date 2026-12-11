@@ -598,3 +598,30 @@ test("a bounded design keeps the deliverable draft and fails explicitly when nei
     assert.deepEqual([drafts, repairs], [1, 0]);
   }
 });
+
+test("a scoped recheck must resolve each surviving prose occurrence against its subject", async t => {
+  const partial = edits(["Upload interval is 900 seconds", intervals[0]]);
+  const base = JSON.parse(cleanCheck);
+  for (const [passage, disposition, accepted] of [
+    ["Summary: uploads run every 900 seconds.", "omit", false],
+    ["Summary: uploads run every 900 seconds.", "uploads", false],
+    ["The cold archive keeps logs for 900 seconds.", "omit", false],
+    ["The cold archive keeps logs for 900 seconds.", "The cold archive", true],
+    ["The cold archive keeps logs for 900 seconds.", "a different archive", false],
+  ] as const) {
+    const original = draft.replace("Upload interval = 900 seconds.", passage);
+    let scoped = 0;
+    const script = scripted([draftCheck], [partial], original);
+    const { controller } = await fixture(t, { ...script.provider, generate: async request => {
+      if (!request.messages[0].content.startsWith("Check the draft's arithmetic and consistency after a scoped edit")) return script.provider.generate(request);
+      scoped++;
+      const occurrences = JSON.parse(request.messages[1].content).occurrences;
+      assert.equal(occurrences.length, 1);
+      assert.equal(occurrences[0].passage, passage);
+      return reply(JSON.stringify({ ...base, figures: [base.figures[0]], editChecks: [base.editChecks[0]], occurrenceChecks:
+        disposition === "omit" ? [] : [{ ...occurrences[0], relation: "different", subject: disposition }] }));
+    } }, configWith({ postDraft: "single" }));
+    assert.equal((await controller.interact(prompt)).content, accepted ? original.replace("Upload interval is 900 seconds", intervals[0]) : original);
+    assert.equal(scoped, 1);
+  }
+});

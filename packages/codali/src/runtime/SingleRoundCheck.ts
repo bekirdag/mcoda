@@ -62,7 +62,7 @@ export function singleRoundLookup(solve: IndependentSolve, found: DraftQuantity[
 export const SINGLE_SOLVE_NOTE = `
 Use names that match the request's explicit field labels ("Pass time" is pass_time). Quote each complete input declaration, including its subject and unit. For textual stipulations return a readbacks list of complete, verbatim request statements assigning a named field. For calculations give formulas over named inputs or other named quantities.`;
 export const SINGLE_RECHECK_PROMPT = `Check the draft's arithmetic and consistency after a scoped edit. Return only JSON. For each calculation give claim (exact quote), expression (arithmetic with physical or counted units in square brackets on its inputs), stated (the value written in the passage), and unit (the result unit copied from the passage). For each calculated result copy its complete labeled assertion as claim. Add operands, the ordered list of independent input or quantity names for the numeric literals in expression. Expanded or chained formulas may be used; recheck every intermediate quantity you use. For each conflict give first and second (exact statements) and why.
-Recheck only these edits, their dependencies (including conclusions and repeated mentions), and any conflicting occurrences. Each numbered edit needs one editChecks entry. Copy its complete replacement into passage. Set supported true only if EVERY changed assertion follows from the request or unchanged facts and the rest of the answer still agrees. Give basis as an exact supporting quote from the request or the original unchanged text, and explain the inference briefly in reason. Preserve the wording of calculations when substituting corrected numbers. Use a directly quoted basis for changes to other assertions. List exact quotes of dependent or repeated claims elsewhere in dependents, or [] if none. Recompute each changed number and each dependent calculation in figures, with the exact passage as claim and units on the operands. For a stipulated value, quote the stipulation in basis. Include each still-present possibleDependentClaims passage in figures even if its value stayed the same. Return conflicts relevant to the edits only, including ones between two unchanged passages that now conflict. Return valid JSON with figures, conflicts and editChecks. Example entry shape: {"edit":0,"passage":"...","supported":true,"basis":"...","reason":"...","dependents":[]}. If support or coverage is uncertain, mark the edit unsupported.`;
+Recheck only these edits, their dependencies (including conclusions and repeated mentions), and any conflicting occurrences. Each numbered edit needs one editChecks entry. Copy its complete replacement into passage. Set supported true only if EVERY changed assertion follows from the request or unchanged facts and the rest of the answer still agrees. Give basis as an exact supporting quote from the request or the original unchanged text, and explain the inference briefly in reason. Preserve the wording of calculations when substituting corrected numbers. Use a directly quoted basis for changes to other assertions. List exact quotes of dependent or repeated claims elsewhere in dependents, or [] if none. Recompute each changed number and each dependent calculation in figures, with the exact passage as claim and units on the operands. For a stipulated value, quote the stipulation in basis. Include each still-present possibleDependentClaims passage in figures even if its value stayed the same. Return conflicts relevant to the edits only, including ones between two unchanged passages that now conflict. Return valid JSON with figures, conflicts and editChecks. Example entry shape: {"edit":0,"passage":"...","supported":true,"basis":"...","reason":"...","dependents":[]}. For each supplied occurrence copy its edit, position, quantity and entire passage into occurrenceChecks. Return relation "same", "different" or "unknown"; for "different" give subject, the exact leading noun phrase of its assertion, excluding a heading. Silent or ambiguous occurrences leave the draft in place. If support or coverage is uncertain, mark the edit unsupported.`;
 
 
 function parsedObject(raw: string): Record<string, unknown> | undefined {
@@ -318,15 +318,48 @@ export function possibleDependents(original: string, revised: string, edits: Ans
   return statements(revised).filter(s => downstream.has(readback(s)?.key ?? ""));
 }
 
-function staleOccurrence(from: Readback, to: Readback, text: string): boolean {
-  const old = scalar(from);
-  return statements(text).some(statement => {
-    const field = readback(statement);
-    if (field?.key === to.key) return field.value !== to.value;
-    if (!old || field) return false;
-    // Unlabelled prose cannot disambiguate a surviving old value in the same
-    // unit. Explicit declarations of a different field stay independent.
-    return !!old.unit && quotesValue(statement, old.value, old.unit);
+interface Occurrence { edit: number; position: number; quantity: string; passage: string }
+
+/** Unlabelled statements (including prose introduced by a section label) need
+ * a subject-specific readback. A scalar declaration already names its owner. */
+export function designOccurrences(original: string, revised: string, edits: AnswerEdit[]): Occurrence[] {
+  const rows = statements(revised);
+  return editedFields(original, revised, edits).flatMap((fields, edit) => {
+    if (!fields) return [];
+    const old = scalar(fields.from);
+    if (!old?.unit) return [];
+    return rows.flatMap((passage, position) => {
+      const candidate = readback(passage);
+      if (candidate && scalar(candidate) || !quotesValue(passage, old.value, old.unit)) return [];
+      return [{ edit, position, quantity: fields.to.key, passage }];
+    });
+  });
+}
+
+function ownerWords(passage: string): string[] {
+  return (passage.toLowerCase().match(/[\p{L}]+/gu) ?? [])
+    .filter(word => !["the", "a", "an", "of", "at", "in", "for", "on", "to", "per", "is"].includes(word))
+    .map(word => word.length > 4 ? word.replace(/(?:ing|ed|s)$/u, "") : word);
+}
+
+/** The disposition must identify this occurrence and quote a distinct subject
+ * at the start of its assertion. A heading such as "Summary:" owns no value. */
+function closedOccurrences(raw: unknown, expected: Occurrence[]): boolean {
+  if (raw === undefined) return expected.length === 0;
+  if (!Array.isArray(raw) || raw.length !== expected.length) return false;
+  return expected.every(item => {
+    const matches = raw.filter(row => row && row.edit === item.edit && row.position === item.position);
+    if (matches.length !== 1) return false;
+    const row = matches[0];
+    if (row.passage !== item.passage || row.quantity !== item.quantity || row.relation !== "different"
+      || typeof row.subject !== "string" || !row.subject.trim()) return false;
+    const clause = item.passage.replace(/^[^:.,;\n]{1,60}:\s*/u, "");
+    const owner = row.subject.trim();
+    if (!clause.startsWith(owner + " ") || !ownerWords(owner).length) return false;
+    const labels = new Set(ownerWords(item.quantity));
+    // An explicit mention of the changed field cannot be cleared by assigning
+    // another word from the same assertion as its subject.
+    return !ownerWords(clause).some(word => labels.has(word));
   });
 }
 
@@ -342,6 +375,7 @@ export function singleRevisionDefect(raw: string, fresh: AnswerCheck, request: s
   const checked = fresh.figures.filter(f => f.matches && !f.error);
   if (checked.length !== fresh.figures.length || data.figures.length !== checked.length) return "unsupported_figure";
   if (required.some(claim => !proven.has(claim))) return "unchecked_dependency";
+  if (!closedOccurrences(data.occurrenceChecks, designOccurrences(original, revised, edits))) return "unresolved_occurrence";
 
   for (const [index, edit] of edits.entries()) {
     const row = data.editChecks.find(entry => entry && entry.edit === index);
@@ -354,7 +388,10 @@ export function singleRevisionDefect(raw: string, fresh: AnswerCheck, request: s
     const pair = editedFields(original, revised, [edit])[0];
     if (!pair) return "unsupported_changed_claim";
     if (statements(request).map(readback).some(source => source?.key === pair.to.key && source.value !== pair.to.value)) return "request_disagrees";
-    if (staleOccurrence(pair.from, pair.to, revised)) return "unresolved_occurrence";
+    if (statements(revised).some(s => {
+      const other = readback(s);
+      return other?.key === pair.to.key && other.value !== pair.to.value;
+    })) return "unresolved_occurrence";
     if (previous?.conflicts.some(c => [c.first, c.second].every(side => revised.includes(side)) &&
       [c.first, c.second].some(side => identity(side).includes(pair.to.key)))) return "unresolved_conflict";
     const given = !!solve?.readbacks?.includes(row.basis) && stipulated(original, revised, edit, request, row.basis);
