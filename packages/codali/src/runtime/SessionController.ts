@@ -73,7 +73,7 @@ import { createTimeTool } from "../tools/system/TimeTool.js";
 import { createTextTool } from "../tools/system/TextTool.js";
 import { createCalendarTool } from "../tools/system/CalendarTool.js";
 import { createBrowserTools } from "../tools/browser/BrowserTool.js";
-import { NAVIGATION_DIGEST_RULE, ResearchNavigation } from "./ResearchNavigation.js";
+import { NAVIGATION_DIGEST_RULE, ResearchNavigation, searchNavigationResults } from "./ResearchNavigation.js";
 import { createBrowserSessionTools } from "../tools/browser/BrowserSessionTool.js";
 import { ToolExecutionError, type ToolDefinition, type ToolDescriptor, type ToolExecutionResult } from "../tools/ToolTypes.js";
 import { createFileTools } from "../tools/filesystem/FileTools.js";
@@ -4226,8 +4226,14 @@ export class SessionController {
         if (navigation && researchTool) {
           const messageSha256 = hash(content), tool = String(request.name);
           const args = argsObject(request.args);
+          if (tool === "docdex_web_research" || tool === "browser_open" || tool === "browser_read") this.navigationMessages!.add(`${call.id}:${messageSha256}`);
+          if (tool === "docdex_web_research") {
+            const results = result.ok ? searchNavigationResults(data.content).map(({ url, kind, excerpt }) => ({
+              url, kind, ...(excerpt ? { excerptChars: excerpt.length, excerptSha256: hash(excerpt) } : {})
+            })) : [];
+            await this.emit("navigation_search", { callId: call.id, messageSha256, query: args.query, ok: result.ok, truncated: data.truncated, results }, false);
+          }
           if (tool === "browser_open" || tool === "browser_read") {
-            this.navigationMessages!.add(`${call.id}:${messageSha256}`);
             const shown = result.ok ? navigation.note(tool, args, data.content, { callId: call.id, messageSha256 }) : undefined;
             if (shown) await this.emit("navigation_read", { ...shown, callId: call.id, messageSha256,
               excerptSha256: hash(JSON.parse(data.content).content ?? "") }, false);

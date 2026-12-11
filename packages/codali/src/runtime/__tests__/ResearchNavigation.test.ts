@@ -70,6 +70,30 @@ test("a browser eviction removes the old pointer as soon as the new snapshot arr
   assert.equal(navigation.closed().find(p => p.snapshotId === "snap-old")?.reason, "snapshot_expired");
 });
 
+test("a reopened snapshot ID starts with the URL and ranges from the new receipt", () => {
+  const nav = new ResearchNavigation();
+  nav.note("browser_open", {}, window("shared", "https://works.example/old", 0, "x".repeat(4000), 8000, {links:{offset:7500,count:30}}));
+  nav.expire("shared");
+  nav.note("browser_open", {}, window("shared", "https://works.example/new", 0, "new", 5000, {links:{offset:4750,count:1}}));
+  const fresh = nav.partlyRead()[0];
+  assert.equal(fresh.url,"https://works.example/new");
+  assert.equal(fresh.shownChars,3);
+  assert.deepEqual(fresh.linkList,{offset:4750, links:1});
+  assert.deepEqual(nav.closed(),[]);
+});
+
+test("a returned address on a fully visible hub and an unread link list both remain eligible", () => {
+  const nav = new ResearchNavigation(), hub = "https://works.example/hub", permit = "https://works.example/permit";
+  const text = `- link "Permit terms"\n  - /url: ${permit}`;
+  nav.note("browser_open", {url:hub}, window("hub", hub, 0, text, text.length));
+  assert.deepEqual(nav.partlyRead()[0].returnedLinks,[{url:permit,label:"Permit terms"}]);
+  assert.ok(nav.guidance()?.includes(permit));
+  nav.note("browser_open", {url:permit}, window("permit", permit,0,"The permit terms.",17));
+  assert.deepEqual(nav.partlyRead(), []);
+  nav.note("browser_open", {url:hub}, window("tail",hub,0,"x".repeat(950),1000,{links:{offset:970,count:1}}));
+  assert.equal(nav.partlyRead()[0].linkList?.offset,970);
+});
+
 test("the link list of a snapshot is located by its heading and counted", () => {
   assert.equal(snapshotLinkList("Plain text with no links."), undefined);
   const text = `${"Body text. ".repeat(300)}`;
@@ -118,7 +142,7 @@ test("researchNavigation: an opened page with unseen text is offered for a keywo
   const run = async (experiments: ExperimentSwitches | undefined, oversized = false) => {
     t.mock.method(DocdexClient.prototype, "initialize", async () => ({ repoId: "fixture" }));
     t.mock.method(DocdexClient.prototype, "waitForIndex", async () => ({ num_docs: 1 }));
-    t.mock.method(DocdexClient.prototype, "webResearch", async () => ({ pages: [{ url: "https://news.example/canal", content: "A local report says lock 14 is closed for gate replacement this winter." }] }));
+    t.mock.method(DocdexClient.prototype, "webResearch", async () => ({ pages: [{ url: "https://news.example/canal", content: "A local report says lock 14 is closed for gate replacement this winter." }], discoveries: [{url:"https://trust.example/permit"}] }));
     const config = structuredClone(base);
     config.interaction = { strategy: "adaptive", maxModelCalls: 12, maxTotalTokens: 400000, timeoutMs: 1_800_000, ...(experiments ? { experiments } : {}) };
     const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "codali-navigation-")));
@@ -167,6 +191,15 @@ test("researchNavigation: an opened page with unseen text is offered for a keywo
   const reads = on.events.filter(event => event.type === "navigation_read").map(event => [event.data.tool, event.data.offset, event.data.chars, event.data.query ?? null, event.data.matchFound ?? null]);
   assert.deepEqual(reads, [["browser_open", 0, 1800, null, null], ["browser_read", body.indexOf("Lock 14 reopens") - 100, 1800, "Lock 14 reopens", true]]);
   // The search made while the page still had unseen text went ahead and was recorded.
+  const searchTrace = on.events.find(e => e.type === "navigation_search" && e.data.callId === "search")!;
+  const searchReceipt = on.events.find(e => e.type === "navigation_delivery" && (e.data.messages as Array<{callId?: string; messageSha256:string}>)
+    .some(m => m.callId === "search" && m.messageSha256 === searchTrace.data.messageSha256))!;
+  const request = on.events.find(e => e.type === "model_request" && e.data.id === searchReceipt.data.modelRequestId)!;
+  const message = (request.data.messages as Array<{toolCallId?: string; content:string}>).find(m => m.toolCallId === "search")!;
+  const page = JSON.parse(JSON.parse(message.content).content).pages[0];
+  assert.equal(searchTrace.data.messageSha256, createHash("sha256").update(message.content).digest("hex"));
+  assert.deepEqual(searchTrace.data.results, [{url:page.url, kind:"page", excerptChars:page.content.length,
+    excerptSha256:createHash("sha256").update(page.content).digest("hex")}, {url:"https://trust.example/permit", kind:"discovery"}]);
   const moved = on.events.filter(event => event.type === "navigation_moved_on");
   assert.equal(moved.length, 1);
   assert.equal(moved[0].data.query, "lock 14 reopening date");
@@ -208,7 +241,12 @@ test("the provider can follow a link from a later window and reopen an expired s
         return call("reopen", "browser_open", { url: hub });
       }
       const page = JSON.parse(envelope.content);
-      if (tool.toolCallId === "reopen") return reply(`The sluice reopens on 6 September (${target}).`);
+      if (tool.toolCallId === "reopen") {
+        assert.ok(guide?.includes(page.snapshotId));
+        evict = false;
+        return call("read-reopened", "browser_read", { snapshotId:page.snapshotId, offset:page.links.offset });
+      }
+      if (tool.toolCallId === "read-reopened") return reply(`The sluice reopens on 6 September (${target}).`);
       if (tool.toolCallId === "links-1") return call("repeat-window", "browser_read", { snapshotId: page.snapshotId, offset: page.offset });
       if (page.url === target) {
         assert.match(page.content, /reopens on 6 September/);
