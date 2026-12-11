@@ -83,12 +83,27 @@ export function completeSingleExtraction(raw: string): boolean {
 /** Independent assertions must include the surrounding sentence or complete JSON member.
  * A schedule fragment or affirmative phrase inside a prohibition is not an assertion. */
 function statements(text: string): string[] {
+  const body = text.trim();
+  if (body.startsWith("{")) {
+    const data = parsedObject(body);
+    if (!data) return [];
+    const members = [...body.matchAll(/(?:^\{|,)\s*("(?:[^"\\]|\\.)*"\s*:\s*(?:"(?:[^"\\]|\\.)*"|-?\d+(?:\.\d+)?(?:e[+-]?\d+)?|true|false|null))\s*(?=[,}])/giu)].map(match => match[1]);
+    // A nested object or duplicate key needs a path-aware proof.
+    if (members.length !== Object.keys(data).length || Object.values(data).some(value => value !== null && typeof value === "object")) return [];
+    return members;
+  }
   return text.split(/(?<=[.!?])(?:\s+|$)|\n+/u).map(part => part.trim()).filter(Boolean);
 }
-const identity = (text: string): string => text.toLowerCase().replace(/^the\s+/u, "").replace(/[\s_-]+/gu, " ").trim();
+const identity = (text: string): string => text.replace(/([a-z])([A-Z])/gu, "$1 $2").toLowerCase().replace(/^the\s+/u, "").replace(/[\s_-]+/gu, " ").trim();
 const assertion = (text: string): string => text.trim().replace(/[.!?]$/u, "");
 interface Readback { key: string; value: string; text: string }
 function readback(text: string): Readback | undefined {
+  if (text.startsWith('"')) {
+    const member = parsedObject("{" + text + "}");
+    if (!member || Object.keys(member).length !== 1) return undefined;
+    const [key, value] = Object.entries(member)[0];
+    return { key: identity(key), value: String(value), text };
+  }
   const match = /^([\p{L}][\p{L}0-9 _-]*?)(?:\s+is\s+|\s*=\s*|:\s+)([^:;\n]+)$/u.exec(assertion(text));
   if (!match) return undefined;
   return { key: identity(match[1]), value: match[2].trim(), text };
@@ -99,8 +114,9 @@ function surrounding(text: string, part: string): string | undefined {
 }
 function stipulated(original: string, revised: string, edit: AnswerEdit, request: string, basis: string): boolean {
   const old = surrounding(original, edit.find), next = surrounding(revised, edit.replace);
-  if (!old || !next || !statements(request).some(s => assertion(s) === assertion(next) && assertion(s) === assertion(basis))) return false;
-  const from = readback(old), to = readback(next);
+  if (!old || !next || !statements(request).includes(basis)) return false;
+  const source = readback(basis), from = readback(old), to = readback(next);
+  if (!source || !to || source.key !== to.key || source.value !== to.value) return false;
   return !!from && !!to && from.key === to.key && old.replace(edit.find, edit.replace) === next;
 }
 
@@ -213,6 +229,22 @@ function namedReceipts(solve: IndependentSolve, request: string, revised: string
 }
 const equalValue = (a: number, b: number): boolean => Math.abs(a - b) <= 1e-9 * Math.max(1, Math.abs(a), Math.abs(b));
 
+export type DesignSolve = IndependentSolve & { readbacks?: string[] };
+export function checkedReadbacks(raw: string, text: string): string[] {
+  const claims = parsedObject(raw)?.readbacks;
+  if (!Array.isArray(claims)) return [];
+  const actual = new Set(statements(text).filter(s => !!readback(s)));
+  return claims.filter((claim): claim is string => typeof claim === "string" && actual.has(claim));
+}
+
+export function scopedFields(original: string, revised: string, edits: AnswerEdit[]): boolean {
+  if (!edits.length || !editedFields(original, revised, edits).every(Boolean)) return false;
+  if (!original.trim().startsWith("{")) return true;
+  const before = parsedObject(original), after = parsedObject(revised);
+  return !!before && !!after && Object.keys(before).length === Object.keys(after).length
+    && Object.keys(before).every(key => Object.prototype.hasOwnProperty.call(after, key) && typeof before[key] === typeof after[key]);
+}
+
 function editedFields(original: string, revised: string, edits: AnswerEdit[]) {
   return edits.map(edit => {
     const old = surrounding(original, edit.find), next = surrounding(revised, edit.replace);
@@ -251,7 +283,7 @@ function staleOccurrence(from: Readback, to: Readback, text: string): boolean {
 }
 
 export function singleRevisionDefect(raw: string, fresh: AnswerCheck, request: string, original: string, revised: string,
-  edits: AnswerEdit[], required: string[], solve?: IndependentSolve, previous?: AnswerCheck): string | undefined {
+  edits: AnswerEdit[], required: string[], solve?: DesignSolve, previous?: AnswerCheck): string | undefined {
   const data = parsedObject(raw);
   if (!data || !Array.isArray(data.figures) || !Array.isArray(data.conflicts) || !Array.isArray(data.editChecks)
     || data.editChecks.length !== edits.length) return "incomplete_edit_check";
@@ -275,7 +307,7 @@ export function singleRevisionDefect(raw: string, fresh: AnswerCheck, request: s
     if (staleOccurrence(pair.from, pair.to, revised)) return "unresolved_occurrence";
     if (previous?.conflicts.some(c => [c.first, c.second].every(side => revised.includes(side)) &&
       [c.first, c.second].some(side => identity(side).includes(pair.to.key)))) return "unresolved_conflict";
-    const given = stipulated(original, revised, edit, request, row.basis);
+    const given = !!solve?.readbacks?.includes(row.basis) && stipulated(original, revised, edit, request, row.basis);
     if (!given && (!scalar(pair.from) || !scalar(pair.to))) return "unsupported_changed_claim";
     for (const claim of row.dependents) {
       if (typeof claim !== "string" || claim.trim().length < 4 || !revised.includes(claim)) return "unchecked_dependency";

@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { DocdexClient } from "../../docdex/DocdexClient.js";
 import { SessionController, type SessionEvent } from "../SessionController.js";
 import { orchestrationHash, type ExperimentSwitches, type OrchestrationConfig } from "../../config/OrchestrationConfig.js";
 import type { Provider, ProviderRequest, ProviderResponse } from "../../providers/ProviderTypes.js";
@@ -19,12 +20,12 @@ const configWith = (experiments?: ExperimentSwitches): OrchestrationConfig => {
   config.interaction = { strategy: "adaptive", maxModelCalls: 10, maxTotalTokens: 200000, timeoutMs: 1_800_000, ...(experiments ? { experiments } : {}) };
   return config;
 };
-const fixture = async (t: test.TestContext, provider: Provider, config: OrchestrationConfig) => {
+const fixture = async (t: test.TestContext, provider: Provider, config: OrchestrationConfig, allowWeb = false) => {
   const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "codali-switch-")));
   const storage = await fs.mkdtemp(path.join(os.tmpdir(), "codali-switch-state-"));
   t.after(async () => { await fs.rm(root, { recursive: true, force: true }); await fs.rm(storage, { recursive: true, force: true }); });
   const events: SessionEvent[] = [];
-  const controller = new SessionController({ workspaceRoot: root, storageRoot: storage, resolved: { config, hash: orchestrationHash(config), source: "test" }, provider, docdex: false, userInstructionsPath: false, onEvent: e => events.push(e), workingStyle: false });
+  const controller = new SessionController({ workspaceRoot: root, storageRoot: storage, resolved: { config, hash: orchestrationHash(config), source: "test" }, provider, docdex: allowWeb, allowWeb, userInstructionsPath: false, onEvent: e => events.push(e), workingStyle: false });
   return { controller, events };
 };
 
@@ -194,7 +195,7 @@ test("postDraft single protects a confirmed figure only in its own passage; the 
       const system = request.messages[0]?.content ?? "";
       if (system.startsWith("Check the draft's arithmetic")) return reply(++checks === 1 ? draftCheck : after);
       if (/Internal consistency audit/.test(system)) return reply(fix);
-      if (system.startsWith("Solve the quantitative core")) return reply(uploadSolve);
+      if (system.startsWith("Solve the quantitative core")) return reply(JSON.stringify({ ...JSON.parse(uploadSolve), readbacks: ["Sorting time is 375 minutes."] }));
       return reply(longDraft);
     } };
     const { controller, events } = await fixture(t, provider, configWith(experiments));
@@ -419,7 +420,8 @@ test("design arms do not reopen a completed numeric draft for another tool round
     const config = configWith({ postDraft });
     Object.assign(config.interaction!, { strategy: "gateway", calculator: true, toolExposure: "native", toolSelection: "progressive", initialTools: ["calculate"] });
     let calls = 0;
-    const { controller, events } = await fixture(t, { name: "fixture", supportsToolCalls: true, generate: async () => {
+    const { controller, events } = await fixture(t, { name: "fixture", supportsToolCalls: true, generate: async request => {
+      if (request.messages[0].content.startsWith("Solve the quantitative core")) return reply("independent solve unavailable");
       if (++calls === 1) return reply(first);
       if (calls === 2) return { ...reply(""), toolCalls: [{ id: "count", name: "calculate", args: { expression: "3+4+6+8" } }] };
       return reply(settled);
@@ -437,7 +439,7 @@ test("a turn deadline during the scoped recheck delivers the completed design dr
   let checks = 0;
   const { controller, events } = await fixture(t, { name: "fixture", supportsToolCalls: true, generate: async request => {
     const system = request.messages[0].content;
-    if (system.startsWith("Solve the quantitative core")) return reply("not a solve");
+    if (system.startsWith("Solve the quantitative core")) return reply(uploadSolve);
     if (system.includes("Internal consistency audit")) return reply(bothIntervals);
     if (system.startsWith("Check the draft's arithmetic")) {
       if (++checks === 1) return reply(draftCheck);
@@ -460,7 +462,7 @@ test("stipulated edits bind the entire assertion with its original subject and p
   ] as const) {
     const initial = draft + "\n" + before;
     const report = JSON.stringify({ figures: [], conflicts: [], editChecks: reviewed([replace], basis) });
-    const script = scripted([draftCheck, report], [edits([find, replace])], initial);
+    const script = scripted([draftCheck, report], [edits([find, replace])], initial, JSON.stringify({ ...JSON.parse(uploadSolve), readbacks: [basis] }));
     const { controller } = await fixture(t, script.provider, configWith({ postDraft: "single" }));
     assert.equal((await controller.interact(prompt + " " + basis)).content, accepted ? initial.replace(find, replace) : initial);
   }
@@ -503,4 +505,49 @@ test("the scoped check cannot clear a stale prose summary or a dependent by quot
   const second = await fixture(t, two.provider, configWith({ postDraft: "single" }));
   assert.equal((await second.controller.interact(prompt)).content, original);
   assert.equal(second.events.find(e => e.type === "consistency_answer_audit_rejected")?.data.reason, "unchecked_dependency");
+});
+
+test("design arm selection survives source evidence, qualitative prose, code examples and scalar JSON output", async t => {
+  const rule = "Archive policy is offline.";
+  const question = "Consult the notice and design the archive. " + rule;
+  t.mock.method(DocdexClient.prototype, "initialize", async () => ({ repoId: "fixture" }));
+  t.mock.method(DocdexClient.prototype, "waitForIndex", async () => ({ num_docs: 1 }));
+  let searches = 0;
+  t.mock.method(DocdexClient.prototype, "webResearch", async () => {
+    searches++;
+    return { pages: [{ url: "https://archives.example/notice", content: "The archive accepts daily attachments." }] };
+  });
+  for (const format of ["prose", "code-example", "json"] as const) for (const mode of ["none", "single"] as const) {
+    const old = format === "json" ? '"archivePolicy":"online"' : "Archive policy is online.";
+    const next = format === "json" ? '"archivePolicy":"offline"' : rule;
+    const initial = format === "json" ? '{' + old + ',"approved":true}' : old + (format === "code-example" ? "\n\n```js\nexport function close() { return true; }\n```" : "\n\nWait — let me recompute the order.");
+    const cfg = configWith({ postDraft: mode });
+    let drafted = false, solves = 0, checks = 0, audits = 0;
+    const before = searches;
+    const { controller, events } = await fixture(t, { name: "fixture", supportsToolCalls: true, generate: async request => {
+      const system = request.messages[0].content;
+      if (system.startsWith("Solve the quantitative core")) { solves++; return reply(JSON.stringify({ inputs: [], quantities: [], readbacks: [rule] })); }
+      if (system.startsWith("Check the draft's arithmetic")) {
+        return reply(JSON.stringify(++checks === 1 ? { figures: [], conflicts: [], readbacks: [old] }
+          : { figures: [], conflicts: [], editChecks: reviewed([next], rule) }));
+      }
+      if (system.includes("Internal consistency audit")) { audits++; return reply(edits([old, next])); }
+      if (!drafted) { drafted = true; return { ...reply(""), toolCalls: [{ id: "notice", name: "codali", args: { name: "docdex_web_research", args: { query: "archive notice" } } }] }; }
+      return reply(initial);
+    } }, cfg, true);
+    assert.equal((await controller.interact(question + (format === "json" ? " Return JSON only." : ""))).content, mode === "single" ? initial.replace(old, next) : initial, format + mode);
+    assert.equal(searches - before, 1);
+    assert.deepEqual([solves, checks, audits], mode === "single" ? [1, 2, 1] : [0, 0, 0]);
+    assert.deepEqual(types(events, /^research_answer_audit|^self_correction_fix/), []);
+  }
+});
+
+test("an unavailable or empty independent solve retains the draft before any edits", async t => {
+  for (const solve of ["not a solve", '{"inputs":[],"quantities":[]}', '{"inputs":[],"quantities":[],"readbacks":["invented requirement"]}']) {
+    const script = scripted([draftCheck, cleanCheck], [bothIntervals], draft, solve);
+    const { controller, events } = await fixture(t, script.provider, configWith({ postDraft: "single" }));
+    assert.equal((await controller.interact(prompt)).content, draft);
+    assert.deepEqual([script.seen.solves, script.seen.checks, script.seen.audits], [1, 0, 0]);
+    assert.equal(events.find(e => e.type === "consistency_answer_audit_skipped")?.data.reason, "missing_independent_solve");
+  }
 });
