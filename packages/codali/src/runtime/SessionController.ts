@@ -2206,10 +2206,21 @@ export class SessionController {
     return { verified: true, taskId: task.id, receiptRefs, ...unreviewedNote };
   }
 
+  private navigationMessages?: Set<string>;
+
   private async auditModelRequest(id: string, binding: string, request: ProviderRequest): Promise<void> {
     await this.emit("model_request", { id, interactionId: this.interactionId, binding, configHash: this.options.resolved.hash,
       messages: request.messages, tools: request.tools, toolChoice: request.toolChoice, maxTokens: request.maxTokens,
       temperature: request.temperature, responseFormat: request.responseFormat });
+    if (this.navigationMessages?.size) {
+      const delivered = request.messages.flatMap(message => {
+        if (message.role !== "user" && message.role !== "tool") return [];
+        const messageSha256 = hash(message.content);
+        if (!this.navigationMessages!.delete(messageSha256)) return [];
+        return [{ role: message.role, callId: message.toolCallId, messageSha256 }];
+      });
+      if (delivered.length) await this.emit("navigation_delivery", { modelRequestId: id, messages: delivered }, false);
+    }
   }
 
   private async applyVerificationGuide(): Promise<void> {
@@ -2532,6 +2543,7 @@ export class SessionController {
       // Requests this turn left behind (an abandoned final call, a lookup the
       // deadline overtook) are cancelled with it.
       if (!abort.signal.aborted) abort.abort(Object.assign(new Error("The turn has ended"), { turnEnded: true }));
+      this.navigationMessages = undefined;
       this.active = undefined; this.interactionAbort = undefined; this.interactionId = undefined; this.activeLimits = undefined;
     }
   }
@@ -3057,6 +3069,7 @@ export class SessionController {
     // re-check limited to them finds nothing they broke.
     const experiments = this.options.resolved.config.interaction?.experiments;
     const navigation = experiments?.researchNavigation === true ? new ResearchNavigation() : undefined;
+    if (navigation) this.navigationMessages = new Set();
     const postDraft = experiments?.postDraft ?? "full";
     const consistencyAudit = async (decision: InteractionDecision): Promise<InteractionDecision> => {
       if (decision.mode !== "answer" || !longProse(decision)) return decision;
@@ -3581,15 +3594,19 @@ export class SessionController {
     const stepDigest = experiments?.researchStepDigest !== false;
     /** experiments.researchNavigation: the pages opened with text still unseen, and how to read on. */
     let navigationNoted = "";
-    const navigationNote = async (step: number): Promise<ProviderMessage | undefined> => {
-      const text = navigation?.guidance();
-      if (!text) return undefined;
-      const pages = navigation!.partlyRead(), state = pages.map(page => `${page.snapshotId}:${page.shownChars}:${page.keywordReads}`).join(",");
-      if (state !== navigationNoted) {
-        navigationNoted = state;
-        await this.emit("navigation_guidance", { step, pages: pages.map(page => ({ url: page.url.slice(0, 500), snapshotId: page.snapshotId, shownChars: page.shownChars, totalChars: page.totalChars, keywordReads: page.keywordReads, ...(page.linkList ? { linkList: page.linkList, linksShown: page.linksShown } : {}) })), closed: navigation!.closed().slice(-20) }, false);
-      }
-      return { role: "user", content: text };
+    let priorClosures = new Map<string, string>();
+    const recordNavigation = async (step: number, callId: string) => {
+      if (!navigation) return;
+      const pages = navigation.partlyRead(), allClosed = navigation.closed();
+      const state = JSON.stringify({ pages, allClosed });
+      if (navigationNoted === state) return;
+      navigationNoted = state;
+      const closed = allClosed.filter(page => priorClosures.get(page.snapshotId) !== page.reason);
+      priorClosures = new Map(allClosed.map(page => [page.snapshotId, page.reason]));
+      const note = navigation.guidance();
+      const guidanceSha256 = note ? hash(note) : undefined;
+      if (guidanceSha256) this.navigationMessages!.add(guidanceSha256);
+      await this.emit("navigation_guidance", { step, callId, pages, closed, guidanceSha256 }, false);
     };
     const requestedItemState = (): ProviderMessage | undefined => {
       if (!requested.length || !researchEvidence.length) return undefined;
@@ -3689,8 +3706,8 @@ export class SessionController {
       }
       const digest = step >= 4 ? stepDigest ? evidenceDigest() : retainedPassages() : undefined;
       const itemState = step >= 2 ? requestedItemState() : undefined;
-      const readOn = step >= 1 ? await navigationNote(step) : undefined;
-      const budgeted = budgetInspection({ messages: [...messages.map(preparedDocdexMessage), ...(digest ? [digest] : []), ...(itemState ? [itemState] : []), ...(readOn ? [readOn] : [])], tools: nativeTools,
+      const readOn = step >= 1 ? navigation?.guidance() : undefined;
+      const budgeted = budgetInspection({ messages: [...messages.map(preparedDocdexMessage), ...(digest ? [digest] : []), ...(itemState ? [itemState] : []), ...(readOn ? [{ role: "user" as const, content: readOn }] : [])], tools: nativeTools,
         toolChoice: turnNative || adaptive && step === 0 ? "auto" : { name: interactionGatewayTool.name },
         maxTokens: limits.maxOutputTokens, temperature: 0, signal }, limits.maxTotalTokens - usage.tokens - auditReserve - codeReserve,
         limits.maxModelCalls - usage.modelCalls - (codeReserve ? 1 : 0), limits.maxSteps - step, 4000, finalSystemPrompt, timing, handoffTools()[0],
@@ -4043,14 +4060,6 @@ export class SessionController {
           else if (typeof args.url === "string" && args.url.trim()) researchAttempts.push({ url: args.url.trim().slice(0, 500) });
           if (researchAttempts.length > 400) researchAttempts.splice(0, researchAttempts.length - 400);
         }
-        if (navigation && researchTool && typeof request.name === "string") {
-          // Which excerpt and how many link addresses this call put in front of the model.
-          const shown = result.ok ? navigation.note(request.name, request.args, result.output) : undefined;
-          if (shown) await this.emit("navigation_read", { ...shown, url: shown.url.slice(0, 500) }, false);
-          // A new search while opened pages still have unseen text: recorded, never blocked.
-          const waiting = request.name === "docdex_web_research" ? navigation.partlyRead() : [];
-          if (waiting.length) await this.emit("navigation_moved_on", { query: String(argsObject(request.args).query ?? "").slice(0, 200), partlyRead: waiting.map(page => ({ url: page.url.slice(0, 500), shownChars: page.shownChars, totalChars: page.totalChars, keywordReads: page.keywordReads })) }, false);
-        }
         if (researchTool && typeof argsObject(request.args).url === "string" && (!result.ok || refusedOpen(result.output))) refusedLinks.add(linkKey(String(argsObject(request.args).url)));
         if (result.ok && researchTool) {
           if (experiments?.researchMidRunDraft === false && !checkpoint) {
@@ -4084,7 +4093,24 @@ export class SessionController {
           data.sourceSha256 = contextHash(original);
           await this.archiveContext([{ sha256: data.sourceSha256, message: original }], { scope: "interaction_tool", tool: request.name });
         }
-        messages.push({ role: "tool", name: call.name, toolCallId: call.id, content: JSON.stringify(data) });
+        const content = JSON.stringify(data);
+        messages.push({ role: "tool", name: call.name, toolCallId: call.id, content });
+        if (navigation && researchTool) {
+          const messageSha256 = hash(content), tool = String(request.name);
+          const args = argsObject(request.args);
+          if (tool === "browser_open" || tool === "browser_read") {
+            this.navigationMessages!.add(messageSha256);
+            const shown = result.ok ? navigation.note(tool, args, data.content, { callId: call.id, messageSha256 }) : undefined;
+            if (shown) await this.emit("navigation_read", { ...shown, callId: call.id, messageSha256,
+              excerptSha256: hash(JSON.parse(data.content).content ?? "") }, false);
+            else if (!result.ok && tool === "browser_read" && typeof args.snapshotId === "string" && result.error?.code === "tool_invalid_args"
+              && result.error.message.startsWith("This browser snapshot is unavailable")) navigation.expire(args.snapshotId);
+            await recordNavigation(step, call.id);
+          }
+          // Record the choice of search and the available pages without attributing a motive.
+          const waiting = tool === "docdex_web_research" ? navigation.partlyRead() : [];
+          if (waiting.length) await this.emit("navigation_moved_on", { callId: call.id, query: String(args.query ?? "").slice(0, 200), partlyRead: waiting }, false);
+        }
       }
       convergence.endRound();
     }

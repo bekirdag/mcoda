@@ -184,13 +184,15 @@ export function createBrowserTools(options: { executablePath?: string; timeoutMs
   // page dozens of times, spending a browser launch on evidence already held.
   const captured = new Map<string, string>();
   let snapshotCount = 0;
-  const store = (value: BrowserSnapshot, key: string): void => {
+  const store = (value: BrowserSnapshot, key: string): string[] => {
+    const expired: string[] = [];
     snapshots.set(value.id, value); captured.set(key, value.id);
     let chars = [...snapshots.values()].reduce((sum, item) => sum + item.content.length, 0);
     for (const [id, item] of snapshots) {
       if (snapshots.size <= MAX_SNAPSHOTS && chars <= MAX_SNAPSHOT_CHARS) break;
-      snapshots.delete(id); chars -= item.content.length;
+      snapshots.delete(id); chars -= item.content.length; expired.push(id);
     }
+    return expired;
   };
   const page = (offset = 0, maxChars = 2400, extra: Record<string, unknown> = {}) => {
     if (!snapshot) throw new ToolExecutionError("tool_invalid_args", "Open a page before reading its snapshot");
@@ -291,9 +293,9 @@ export function createBrowserTools(options: { executablePath?: string; timeoutMs
         }
         signal.throwIfAborted();
         snapshot = { ...result, id: `snap-${++snapshotCount}`, url: browserUrl(result.url), capturedAt: new Date().toISOString() };
-        store(snapshot, captureKey);
+        const expired = store(snapshot, captureKey);
         const start = (args as { scope?: string }).scope !== "page" && snapshot.scope === "page" ? snapshotContentStart(snapshot.content) : 0;
-        return page(start);
+        return page(start, undefined, options.linkIndex && expired.length ? { expiredSnapshots: expired } : {});
       })().finally(async () => {
         worker?.kill("SIGKILL");
         await browser?.close().catch(() => undefined);

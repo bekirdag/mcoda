@@ -96,27 +96,19 @@ export interface ExperimentSwitches {
    * is delivered, with no check, audit or thinking-aloud clean-up. An answer
    * cut at an output limit is completed in every setting. */
   postDraft?: "full" | "single" | "none";
-  /** Research turns: write and hold a draft part-way through. Default true.
-   * Off: if the final answer then cannot be written (service failure, time
-   * limit), what is delivered is the list of pages read with one excerpt each,
-   * marked as evidence and not an answer. */
+  /** Write and hold the full mid-run research draft (default true).
+   * With this disabled, a bounded sentence-selection checkpoint can supply a
+   * cited partial answer on failure. Unsettled work remains identified. */
   researchMidRunDraft?: boolean;
-  /** Research turns: add to each step the list of sources consulted, the
-   * progress note and its advice, and the state of the requested items.
-   * Default true. Off: only passages read earlier whose text is no longer in
-   * the conversation are still carried. The push for requested items an answer
-   * leaves out is not part of this switch. */
+  /** Include the per-step source and progress digest (default true). Both
+   * settings retain lost passages and requested-item steering. */
   researchStepDigest?: boolean;
-  /** Research turns: audit the answer against the retrieved passages. Default
-   * true. Off: the answer's citations are still checked against the pages opened. */
+  /** Audit the answer against retrieved passages (default true). Both
+   * settings check citations against pages opened in this session. */
   researchAudit?: boolean;
-  /** Research turns, default false. On: each page result says where the page's
-   * link list starts; every research step lists the pages opened whose text
-   * was only partly shown, with advice to read on by keyword or follow a
-   * listed link before searching again; the digest no longer says not to
-   * fetch a consulted source again. Each page read, each note and each search
-   * made while a page still had unseen text is recorded as an event. Nothing
-   * is blocked, and the request's item list is not used. */
+  /** Offer targeted reads and returned links for the active question (default
+   * false). The advisory records bounded windows, delivered tool messages and
+   * searches while pages are available, with or without requested items. */
   researchNavigation?: boolean;
 }
 export interface OrchestrationConfig {

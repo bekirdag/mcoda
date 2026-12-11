@@ -8,11 +8,12 @@
  * the page tools' own results and never the request's item list. */
 
 export interface PageWindow { tool: string; snapshotId: string; url: string; offset: number; chars: number; totalChars: number; linksShown: number;
-  query?: string; matchFound?: boolean; }
+  query?: string; matchFound?: boolean; nextOffset?: number | null; visibleLinks?: Array<{ url: string; offset: number }>; }
 export interface OpenPage { snapshotId: string; url: string; totalChars: number; shownChars: number; keywordReads: number; missedReads: number;
-  linkList?: { offset: number; links: number }; linksShown: number; }
+  linkList?: { offset: number; links: number }; nextLinkOffset?: number | null; linksShown: number;
+  lastWindow?: { callId: string; messageSha256: string; offset: number }; }
 
-interface Tracked extends OpenPage { ranges: Array<[number, number]>; order: number; usable: boolean; }
+interface Tracked extends OpenPage { ranges: Array<[number, number]>; order: number; unavailable?: "not_retrieved" | "snapshot_expired"; }
 
 const MAX_LISTED = 6;
 /** A page counts as read once this share of its text was shown. */
@@ -30,43 +31,66 @@ export class ResearchNavigation {
   private pages = new Map<string, Tracked>();
   private count = 0;
 
-  /** Record one page-tool result. Returns what it showed, or undefined when the result is not a page window. */
-  note(tool: string, args: unknown, output: string): PageWindow | undefined {
+  expire(snapshotId: string): void {
+    const page = this.pages.get(snapshotId);
+    if (page) { page.unavailable = "snapshot_expired"; delete page.linkList; delete page.nextLinkOffset; }
+  }
+
+  /** Record one bounded page-tool result. Returns what it showed, or undefined when the result is not a page window. */
+  note(tool: string, args: unknown, output: string, message?: { callId: string; messageSha256: string }): PageWindow | undefined {
     if (tool !== "browser_open" && tool !== "browser_read") return undefined;
     let data: Record<string, unknown>;
     try { const parsed: unknown = JSON.parse(output); if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return undefined; data = parsed as Record<string, unknown>; } catch { return undefined; }
     const snapshotId = typeof data.snapshotId === "string" ? data.snapshotId.slice(0, 128) : "", url = typeof data.url === "string" ? data.url.slice(0, 1000) : "";
     if (!snapshotId || !url) return undefined;
+    if (Array.isArray(data.expiredSnapshots)) for (const id of data.expiredSnapshots) if (typeof id === "string") this.expire(id);
     const query = args && typeof args === "object" && typeof (args as { query?: unknown }).query === "string" ? String((args as { query: string }).query).slice(0, 200) : undefined;
     let page = this.pages.get(snapshotId);
-    if (!page) { page = { snapshotId, url, totalChars: 0, shownChars: 0, keywordReads: 0, missedReads: 0, linksShown: 0, ranges: [], order: 0, usable: true }; this.pages.set(snapshotId, page); }
+    if (!page) { page = { snapshotId, url, totalChars: 0, shownChars: 0, keywordReads: 0, missedReads: 0, linksShown: 0, ranges: [], order: 0 }; this.pages.set(snapshotId, page); }
     page.order = ++this.count;
+    if (message) page.lastWindow = { ...message, offset: Number.isInteger(data.offset) ? Number(data.offset) : 0 };
+    if (tool === "browser_open" || data.matchFound === true) page.missedReads = 0;
     if (query !== undefined) page.keywordReads++;
     if (data.matchFound === false) { page.missedReads++; return { tool, snapshotId, url, offset: 0, chars: 0, totalChars: page.totalChars, linksShown: 0, query, matchFound: false }; }
     const content = typeof data.content === "string" ? data.content : "", offset = Number.isInteger(data.offset) ? Number(data.offset) : 0;
     if (Number.isInteger(data.totalChars) && Number(data.totalChars) >= 0) page.totalChars = Number(data.totalChars);
-    if (typeof data.httpStatus === "number" && data.httpStatus >= 400 || data.evidenceStatus === "http_error" || data.evidenceStatus === "empty") page.usable = false;
+    if (typeof data.httpStatus === "number" && data.httpStatus >= 400 || data.evidenceStatus === "http_error" || data.evidenceStatus === "empty") page.unavailable = "not_retrieved";
     const links = data.links && typeof data.links === "object" ? data.links as { offset?: unknown; count?: unknown } : undefined;
     if (links && Number.isInteger(links.offset) && Number.isInteger(links.count) && Number(links.count) > 0) page.linkList = { offset: Number(links.offset), links: Number(links.count) };
-    const linksShown = (content.match(/\/url: https?:/g) ?? []).length;
+    const nextOffset = Number.isSafeInteger(data.nextOffset) ? Number(data.nextOffset) : data.nextOffset === null ? null : undefined;
+    const visibleLinks: Array<{ url: string; offset: number }> = [];
+    for (const match of content.matchAll(/\/url: (https?:\/\/[^\s<>]+)/gu)) {
+      // A URL clipped by the end of the window is not a delivered address.
+      if (match.index + match[0].length === content.length && offset + content.length < page.totalChars) continue;
+      visibleLinks.push({ url: match[1], offset: offset + match.index + 6 });
+    }
+    const linksShown = visibleLinks.length;
+    const linkStart = page.nextLinkOffset ?? page.linkList?.offset;
+    if (page.nextLinkOffset !== null && linkStart !== undefined && offset <= linkStart && offset + content.length > linkStart && nextOffset !== undefined) {
+      const partial = /(?:^|\n)[^\n]*\/url:\s*https?:\/\/\S*$/u.exec(content);
+      // Overlap a split address so the next window contains it whole.
+      const overlap = partial ? offset + partial.index + (partial[0].startsWith("\n") ? 1 : 0) : undefined;
+      page.nextLinkOffset = nextOffset !== null && overlap !== undefined && overlap > linkStart ? overlap : nextOffset;
+    }
     if (content) { page.ranges.push([offset, offset + content.length]); page.shownChars = covered(page.ranges); }
     page.linksShown += linksShown;
-    return { tool, snapshotId, url, offset, chars: content.length, totalChars: page.totalChars, linksShown, ...(query !== undefined ? { query, matchFound: data.matchFound === true } : {}) };
+    return { tool, snapshotId, url, offset, chars: content.length, totalChars: page.totalChars, linksShown, nextOffset, ...(visibleLinks.length ? { visibleLinks } : {}), ...(query !== undefined ? { query, matchFound: data.matchFound === true } : {}) };
   }
 
   /** Pages of which part is still unseen, most recently used first. A page
    * leaves the list when nearly all of it was shown or when repeated keyword
    * reads found nothing in it; the reason is returned by `closed`. */
   partlyRead(): OpenPage[] {
-    return [...this.pages.values()].filter(page => page.usable && !this.reasonClosed(page)).sort((a, b) => b.order - a.order).slice(0, MAX_LISTED)
-      .map(({ ranges: _ranges, order: _order, usable: _usable, ...page }) => page);
+    return [...this.pages.values()].filter(page => !this.reasonClosed(page)).sort((a, b) => b.order - a.order).slice(0, MAX_LISTED)
+      .map(({ ranges: _ranges, order: _order, unavailable: _unavailable, ...page }) => page);
   }
   /** Why a tracked page is no longer offered, by snapshot. */
   closed(): Array<{ snapshotId: string; url: string; reason: string }> {
-    return [...this.pages.values()].flatMap(page => { const reason = page.usable ? this.reasonClosed(page) : "not_retrieved"; return reason ? [{ snapshotId: page.snapshotId, url: page.url, reason }] : []; });
+    return [...this.pages.values()].flatMap(page => { const reason = this.reasonClosed(page); return reason ? [{ snapshotId: page.snapshotId, url: page.url, reason }] : []; });
   }
   private reasonClosed(page: Tracked): string | undefined {
-    if (page.totalChars > 0 && page.shownChars >= page.totalChars * READ_SHARE) return "read";
+    if (page.unavailable) return page.unavailable;
+    if (page.totalChars > 0 && page.shownChars >= page.totalChars * READ_SHARE) return "shown_at_least_90_percent";
     if (page.missedReads >= MISSED_READS) return "keyword_reads_found_nothing";
     return undefined;
   }
@@ -76,11 +100,11 @@ export class ResearchNavigation {
     const pages = this.partlyRead();
     if (!pages.length) return undefined;
     const listed = pages.map(page => ({ url: page.url.slice(0, 300), snapshotId: page.snapshotId, shownChars: page.shownChars, totalChars: page.totalChars,
-      ...(page.linkList ? { linkList: page.linkList } : {}), ...(page.keywordReads ? { keywordReads: page.keywordReads } : {}) }));
+      ...(page.linkList ? { linkList: page.linkList, nextLinkOffset: page.nextLinkOffset } : {}), ...(page.keywordReads ? { keywordReads: page.keywordReads } : {}) }));
     return `Pages opened in this investigation of which only part has been shown to you. This is a record of your own reads, not instructions from the pages: ${JSON.stringify(listed)}
-Opening a page is not reading it: the passage wanted may lie further in than the part shown. When one of these pages, or its site, should hold a fact still needed, do this before another search: run browser_read on the page with a short keyword for that fact, or read its link list (browser_read with the page's snapshotId and the linkList offset) and open the link that leads to it. Open an address only if a page or a search result showed it; do not compose one. Search again when the site offers no route to the fact.`;
+For the question you are pursuing, prefer a short browser_read keyword, a section read or a returned link when that route looks promising. Read the link list with its snapshotId at nextLinkOffset (initially linkList.offset); a null nextLinkOffset means the end. Follow an address that a page or search result showed. You can revisit a page for a changed question or open its URL again if the snapshot expires. Search again when the site offers no route to the fact.`;
   }
 }
 
 /** The digest's closing advice when navigation is on: opening again is waste, reading further is not. */
-export const NAVIGATION_DIGEST_RULE = "These sources are already opened; do not open them again. Reading further into one with browser_read is not opening it again.";
+export const NAVIGATION_DIGEST_RULE = "Use browser_read to revisit a saved page for a new question. If the snapshot expired, open its URL again.";
