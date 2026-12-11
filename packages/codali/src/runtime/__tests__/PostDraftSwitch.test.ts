@@ -695,13 +695,20 @@ test("a hyphenated interval needs its own disposition at the scaled value's offs
   }
 });
 
-test("a sentence dash cannot attach the next clause's unit to a stale value", async t => {
+test("an interval can inherit its unit from the surrounding statement", async t => {
   const forms = [
-    ...[" — ", "—", "— ", " —", "–"].map(separator => ({ unit: "seconds", value: "900", separator })),
-    { unit: "minutes", value: "15", separator: " — " },
+    ...[" — ", "—", "— ", " —", "–"].map(separator => ({
+      clause: "measured in seconds, uploads recur every 900" + separator + "minutes are the units on the timer", value: "900", stale: true })),
+    ...[" — minutes are the units on the timer", " — seconds would be too short", "—seconds would be too short", ""].map(end => ({
+      clause: "measured in minutes, uploads recur every 15" + end, value: "15", stale: true })),
+    { clause: "the timer lists seconds or minutes, and uploads recur every 15", value: "15", stale: true },
+    { clause: "measured in minutes, the dial shows a 15—seconds would be too short", value: "15", stale: true },
+    { clause: "measured in minutes, the archive interval keeps backups 15 seconds apart", value: "15", stale: false },
+    { clause: "measured in minutes, the archive interval keeps backups on a 15-second interval", value: "15", stale: false },
+    { clause: "measured in hours, the archive keeps the logs for 15", value: "15", stale: false },
   ];
-  for (const { unit, value, separator } of forms) {
-    const passage = `The cold archive keeps logs for 900 seconds; measured in ${unit}, uploads recur every ${value}${separator}minutes are the units on the timer.`;
+  for (const { clause, value, stale } of forms) {
+    const passage = "The cold archive keeps logs for 900 seconds; " + clause + ".";
     const original = draft.replace("Upload interval = 900 seconds.", passage);
     const script = scripted([draftCheck], [edits(["Upload interval is 900 seconds", intervals[0]])], original);
     const clean = JSON.parse(cleanCheck);
@@ -713,9 +720,27 @@ test("a sentence dash cannot attach the next clause's unit to a stale value", as
       return reply(JSON.stringify({ ...clean, figures: clean.figures.slice(0, 1), editChecks: clean.editChecks.slice(0, 1),
         occurrenceChecks: [{ ...occurrences[0], subject: "The cold archive", relation: "different" }] }));
     } }, configWith({ postDraft: "single" }));
-    assert.equal((await controller.interact(prompt)).content, original);
-    assert.deepEqual(offsets, [passage.indexOf("900"), passage.lastIndexOf(value)]);
-    assert.ok(events.some(e => e.type === "consistency_answer_audit_rejected" && e.data.reason === "unresolved_occurrence"));
+    assert.equal((await controller.interact(prompt)).content, stale ? original : original.replace("Upload interval is 900 seconds", intervals[0]), clause);
+    assert.deepEqual(offsets, stale ? [passage.indexOf("900"), passage.lastIndexOf(value)] : [passage.indexOf("900")], clause);
+    assert.equal(events.some(e => e.type === "consistency_answer_audit_rejected" && e.data.reason === "unresolved_occurrence"), stale, clause);
+  }
+});
+
+test("inherited rate units keep their denominator for each stated alternative", async t => {
+  const before = "Check allowance is 900 seconds per box.", after = "Check allowance is 60 seconds per box.";
+  for (const [denominator, stale] of [["box", true], ["cart", false]] as const) {
+    const passage = "For the second check the scale lists minutes or seconds per " + denominator + ", and the dial reads 15.";
+    const initial = before + "\n" + passage;
+    const prior = JSON.stringify({ figures: [], conflicts: [], readbacks: [before] });
+    const script = scripted([prior], [edits([before, after])], initial, JSON.stringify({ inputs: [], quantities: [], readbacks: [after] }));
+    let offsets: number[] | undefined;
+    const { controller } = await fixture(t, { ...script.provider, generate: async request => {
+      if (!request.messages[0].content.startsWith("Check the draft's arithmetic and consistency after a scoped edit")) return script.provider.generate(request);
+      offsets = JSON.parse(request.messages[1].content).occurrences.map((row: { offset: number }) => row.offset);
+      return reply(JSON.stringify({ figures: [], conflicts: [], editChecks: reviewed([after], after), occurrenceChecks: [] }));
+    } }, configWith({ postDraft: "single" }));
+    assert.equal((await controller.interact("Design the handoff. " + after)).content, stale ? initial : initial.replace(before, after));
+    assert.deepEqual(offsets, stale ? [passage.indexOf("15")] : []);
   }
 });
 

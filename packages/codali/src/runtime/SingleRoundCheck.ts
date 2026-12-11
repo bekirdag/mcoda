@@ -398,25 +398,46 @@ function distinctOwner(subject: string, quantity: string, object = ""): boolean 
 
 // A quantity can be written as a measure or as a hyphenated modifier.
 // Read its unit without normalizing the passage or moving the token offset.
-const followingUnit = /^(?:\p{Dash}|\s*)([\p{L}%]+(?:(?:\s*\/\s*|\s+per\s+)[\p{L}]+)*)/u;
+const unitTerm = /[\p{L}%]+(?:\^?[23])?/u.source;
+const rateSuffix = String.raw`(?:(?:\s*\/\s*|\s+per\s+)${unitTerm})*`;
+const followingUnit = new RegExp(String.raw`^(?:\p{Dash}|\s*)(${unitTerm}${rateSuffix})`, "iu");
+const declaredUnits = new RegExp(String.raw`(${unitTerm}(?:\s+or\s+${unitTerm})*)(${rateSuffix})`, "giu");
 
 function sameRemovedScalar(passage: string, match: RegExpMatchArray, old: { value: number; unit: string }): boolean {
   const value = Number(match[0].replace(/,/gu, ""));
-  const suffix = passage.slice(match.index! + match[0].length);
-  // A dash may introduce a unit or start a new clause. Keep the occurrence
-  // if either reading matches. Only an attached unit can establish ownership.
+  const prefix = passage.slice(0, match.index!), suffix = passage.slice(match.index! + match[0].length);
   const dash = /^\s*\p{Dash}\s*/u.exec(suffix);
   if (dash && value === old.value) return true;
+  const from = parseUnit(old.unit, "bytes", true);
+  if (!old.unit || !from) return value === old.value;
+  const equivalent = (found: NonNullable<typeof from>): boolean => {
+    const dimensions = new Set([...Object.keys(from.dims), ...Object.keys(found.dims)]);
+    return [...dimensions].every(key => (from.dims[key] ?? 0) === (found.dims[key] ?? 0))
+      && equalValue(old.value * from.factor, value * found.factor);
+  };
+
   const unit = followingUnit.exec(dash ? suffix.slice(dash[0].length) : suffix)?.[1];
-  const from = parseUnit(old.unit, "bytes", true), found = parseUnit(unit, "bytes", true);
-  // Unspecified units and arbitrary prose after a number cannot disprove a
-  // match. Explicit physical or compound units can, including a change of scale.
-  if (!old.unit || !unit || !from || !found) return value === old.value;
-  const explicit = Object.keys(found.dims).some(name => !name.startsWith("#")) || /[ /]/u.test(unit);
-  if (!explicit) return value === old.value;
-  const dimensions = new Set([...Object.keys(from.dims), ...Object.keys(found.dims)]);
-  return [...dimensions].every(key => (from.dims[key] ?? 0) === (found.dims[key] ?? 0))
-    && equalValue(old.value * from.factor, value * found.factor);
+  const found = unit && parseUnit(unit, "bytes", true);
+  if (found && (Object.keys(found.dims).some(name => !name.startsWith("#")) || /[ /]/u.test(unit))) {
+    if (equivalent(found)) return true;
+    // Ordinary attached units and adjectival compounds such as "a 15-second
+    // interval" bind this number locally. A sentence dash can start new prose.
+    const modifier = dash && !/\s/u.test(dash[0]) && /\b(?:a|an|the|each|every)\s+$/iu.test(prefix)
+      && /^\s+[\p{L}-]+(?=\s*(?:[.,;!?]|$))/u.test(suffix.slice(dash[0].length + unit.length));
+    if (!dash || modifier) return false;
+  }
+  if (value === old.value) return true;
+
+  // A bare number can inherit a preceding unit. Consider each possible unit
+  // in the statement, including alternatives with a shared denominator.
+  // This only identifies a candidate; it does not establish who owns it.
+  for (const declaration of prefix.matchAll(declaredUnits)) {
+    for (const numerator of declaration[1].split(/\s+or\s+/iu)) {
+      const candidate = parseUnit(numerator + declaration[2], "bytes", true);
+      if (candidate && equivalent(candidate)) return true;
+    }
+  }
+  return false;
 }
 
 /** A complete scalar member names its owner directly. In prose keep the exact
