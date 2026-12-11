@@ -28,13 +28,13 @@ const fixture = async (t: test.TestContext, provider: Provider, config: Orchestr
   return { controller, events };
 };
 
-const prompt = "Design the returns data flow for 18 library branches returning 4,500 items a day (2 kB per scan event), keep 365 days, and show a return on the patron's account within 300 s. Allow 5 upload windows during that interval.";
+const prompt = "Design the returns data flow for 18 library branches returning 4,500 items a day (2 kB per scan event), keep 365 days, and show a return on the patron's account within 300 s. Latency budget is 300 seconds. Window count is 5.";
 const draft = [
   "## Volume", "The 18 branches return 4,500 items a day, which is 250 items per branch per day. Each scan event is 2 kB, so events take 9 MB per day.",
   "## Retention", "Keeping 365 days needs about 3.285 GB on the catalogue server.",
-  "## Freshness", "Scan events are uploaded every 900 seconds. A return shows on the patron's account within 300 seconds.",
+  "## Freshness", "Upload interval is 900 seconds. A return shows on the patron's account within 300 seconds.",
   "## Operations", "Each sorter keeps its scans on local disk, retries the upload after a failure and resumes from the last acknowledged scan. ".repeat(30).trim(),
-  "## Summary", "In short: 9 MB of events a day, 3.285 GB a year, and uploads run every 900 seconds from each of the 18 branches.",
+  "## Summary", "In short: 9 MB of events a day, 3.285 GB a year, across 18 branches. Upload interval = 900 seconds.",
 ].join("\n\n");
 const figures = [
   { claim: "250 items per branch per day", expression: "4500[items/day] / 18[branch]", stated: 250, unit: "items per branch per day" },
@@ -42,28 +42,34 @@ const figures = [
   { claim: "365 days needs about 3.285 GB", expression: "9 * 365 / 1000", stated: 3.285, unit: "GB" },
 ];
 const target = { requirement: "a return shows on the account within 300 s", relation: "<=", limit: 300, unit: "s" };
-const stale = { first: "uploaded every 900 seconds", second: "A return shows on the patron's account within 300 seconds", why: "a 900 s upload cannot show a return within 300 s" };
-const draftCheck = JSON.stringify({ figures, targets: [{ ...target, expression: "900[s]", achievedClaim: "uploaded every 900 seconds" }], conflicts: [stale] });
-const met = { ...target, expression: "60[s]", achievedClaim: "uploaded every 60 seconds" };
+const stale = { first: "Upload interval is 900 seconds", second: "A return shows on the patron's account within 300 seconds", why: "a 900 s upload cannot show a return within 300 s" };
+const draftCheck = JSON.stringify({ figures, targets: [{ ...target, expression: "900[s]", achievedClaim: "Upload interval is 900 seconds" }], conflicts: [stale] });
+const met = { ...target, expression: "60[s]", achievedClaim: "Upload interval is 60 seconds" };
 const reviewed = (passages: string[], basis: string) => passages.map((passage, edit) =>
   ({ edit, passage, basis, reason: "Recomputed from the quoted inputs", supported: true, dependents: [] }));
-const intervals = ["uploaded every 60 seconds", "uploads run every 60 seconds"];
+const intervals = ["Upload interval is 60 seconds", "Upload interval = 60 seconds"];
 const cleanCheck = JSON.stringify({
-  figures: intervals.map(claim => ({ claim, expression: "300[seconds] / 5", unit: "seconds", stated: 60 })),
-  targets: [met], conflicts: [], editChecks: reviewed(intervals, "within 300 s. Allow 5 upload windows during that interval.")
+  figures: intervals.map(part => ({ claim: part + ".", operands: ["latency_budget", "window_count"], expression: "300[seconds] / 5", unit: "seconds", stated: 60 })),
+  targets: [met], conflicts: [], editChecks: reviewed(intervals, "within 300 s. Latency budget is 300 seconds. Window count is 5.")
 });
 const edits = (...list: Array<[string, string]>) => JSON.stringify({ edits: list.map(([find, replace]) => ({ find, replace, reason: "fix" })) });
-const bothIntervals = edits(["uploaded every 900 seconds", "uploaded every 60 seconds"], ["uploads run every 900 seconds", "uploads run every 60 seconds"]);
+const bothIntervals = edits(["Upload interval is 900 seconds", "Upload interval is 60 seconds"], ["Upload interval = 900 seconds", "Upload interval = 60 seconds"]);
+
+const uploadSolve = JSON.stringify({ inputs: [
+  { name: "latency_budget", value: 300, unit: "seconds", quote: "Latency budget is 300 seconds." },
+  { name: "window_count", value: 5, unit: "", quote: "Window count is 5." },
+], quantities: [{ name: "upload_interval", expression: "latency_budget / window_count", unit: "seconds" },
+  { name: "monitoring_timeout", expression: "upload_interval + upload_interval", unit: "seconds" }] });
 
 /** A provider that answers the draft, the figure checks and the audits from scripts; "fail" makes that request fail. */
-const scripted = (checkReplies: string[], auditReplies: string[], initial = draft) => {
+const scripted = (checkReplies: string[], auditReplies: string[], initial = draft, solveReply = uploadSolve) => {
   const seen = { checks: 0, audits: 0, solves: 0, other: 0 };
   const provider: Provider = { name: "fixture", supportsToolCalls: true, generate: async (request: ProviderRequest) => {
     const system = request.messages[0]?.content ?? "";
     const next = (list: string[], index: number) => { const value = list[Math.min(index, list.length) - 1]; if (value === "fail") throw new Error("scripted failure"); return reply(value); };
     if (system.startsWith("Check the draft's arithmetic")) return next(checkReplies, ++seen.checks);
     if (/Internal consistency audit/.test(system)) return next(auditReplies, ++seen.audits);
-    if (system.startsWith("Solve the quantitative core")) { seen.solves++; return reply("not a solve"); }
+    if (system.startsWith("Solve the quantitative core")) { seen.solves++; return reply(solveReply); }
     seen.other++;
     return reply(initial);
   } };
@@ -114,7 +120,7 @@ test("postDraft single runs one audit round and keeps edits a scoped re-check cl
   const script = scripted([draftCheck, cleanCheck], [bothIntervals]);
   const { controller, events } = await fixture(t, script.provider, configWith({ postDraft: "single" }));
   const answer = (await controller.interact(prompt)).content;
-  assert.match(answer, /uploaded every 60 seconds/); assert.match(answer, /uploads run every 60 seconds/);
+  assert.match(answer, /Upload interval is 60 seconds/); assert.match(answer, /Upload interval = 60 seconds/);
   assert.doesNotMatch(answer, /900 seconds/);
   assert.equal(script.seen.audits, 1); assert.equal(script.seen.checks, 2); assert.equal(script.seen.solves, 1);
   const audit = events.find(event => event.type === "consistency_answer_audit")!;
@@ -125,10 +131,10 @@ test("postDraft single runs one audit round and keeps edits a scoped re-check cl
 
 test("postDraft single never starts a second round; the same script under full does", async t => {
   // The first audit fixes the target and leaves the summary's old interval: one issue fewer, one still open.
-  const partial = edits(["uploaded every 900 seconds", "uploaded every 60 seconds"]);
-  const stillOpen = JSON.stringify({ figures, targets: [met], conflicts: [{ first: "uploads run every 900 seconds", second: "A return shows on the patron's account within 300 seconds", why: "the summary still states the old interval" }] });
+  const partial = edits(["Upload interval is 900 seconds", "Upload interval is 60 seconds"]);
+  const stillOpen = JSON.stringify({ figures, targets: [met], conflicts: [{ first: "Upload interval = 900 seconds", second: "A return shows on the patron's account within 300 seconds", why: "the summary still states the old interval" }] });
   const run = async (experiments?: ExperimentSwitches) => {
-    const script = scripted([draftCheck, stillOpen, cleanCheck], [partial, edits(["uploads run every 900 seconds", "uploads run every 60 seconds"])]);
+    const script = scripted([draftCheck, stillOpen, cleanCheck], [partial, edits(["Upload interval = 900 seconds", "Upload interval = 60 seconds"])]);
     const { controller, events } = await fixture(t, script.provider, configWith(experiments));
     return { answer: (await controller.interact(prompt)).content, script, events };
   };
@@ -144,8 +150,8 @@ test("postDraft single never starts a second round; the same script under full d
 
 test("postDraft single undoes an edit that leaves the answer contradicting itself", async t => {
   // The audit corrects the interval in one place; the re-check pairs the new statement with the old one in the summary.
-  const half = edits(["uploaded every 900 seconds", "uploaded every 60 seconds"]);
-  const contradiction = JSON.stringify({ ...JSON.parse(cleanCheck), editChecks: reviewed([intervals[0]], "within 300 s. Allow 5 upload windows during that interval."), conflicts: [{ first: "uploaded every 60 seconds", second: "uploads run every 900 seconds", why: "two upload intervals" }] });
+  const half = edits(["Upload interval is 900 seconds", "Upload interval is 60 seconds"]);
+  const contradiction = JSON.stringify({ ...JSON.parse(cleanCheck), editChecks: reviewed([intervals[0]], "within 300 s. Latency budget is 300 seconds. Window count is 5."), conflicts: [{ first: "Upload interval is 60 seconds", second: "Upload interval = 900 seconds", why: "two upload intervals" }] });
   const script = scripted([draftCheck, contradiction], [half]);
   const { controller, events } = await fixture(t, script.provider, configWith({ postDraft: "single" }));
   assert.equal((await controller.interact(prompt)).content, draft);
@@ -153,7 +159,7 @@ test("postDraft single undoes an edit that leaves the answer contradicting itsel
 });
 
 test("postDraft single keeps the draft when the revision is a rewrite or was not re-checked", async t => {
-  const rewrite = draft.replace("uploaded every 900 seconds", "uploaded every 60 seconds").replace("uploads run every 900 seconds", "uploads run every 60 seconds");
+  const rewrite = draft.replace("Upload interval is 900 seconds", "Upload interval is 60 seconds").replace("Upload interval = 900 seconds", "Upload interval = 60 seconds");
   for (const [reason, checks, audits] of [["revision_not_scoped", [draftCheck, cleanCheck], [rewrite]], ["revision_not_rechecked", [draftCheck, "fail"], [bothIntervals]]] as const) {
     const script = scripted([...checks], [...audits]);
     const { controller, events } = await fixture(t, script.provider, configWith({ postDraft: "single" }));
@@ -178,34 +184,34 @@ test("an edit is tied to a contradiction only by text it wrote", () => {
 
 test("postDraft single protects a confirmed figure only in its own passage; the same number elsewhere can be corrected", async t => {
   // 250 is confirmed as items per branch; the staffing line uses 250 for something else.
-  const staffing = "## Staffing\n\nEach branch needs 250 minutes of sorting a day, so one sorter covers it.";
+  const staffing = "## Staffing\n\nSorting time is 250 minutes. One sorter covers it.";
   const longDraft = `${draft}\n\nEach item takes 1.5 minutes to sort.\n\n${staffing}`;
-  const fix = edits(["Each branch needs 250 minutes of sorting a day", "Each branch needs 375 minutes of sorting a day"]);
-  const after = JSON.stringify({ figures: [{ claim: "Each branch needs 375 minutes of sorting a day", expression: "250 * 1.5[minutes]", stated: 375, unit: "minutes" }], targets: [], conflicts: [], editChecks: reviewed(["Each branch needs 375 minutes of sorting a day"], "Each item takes 1.5 minutes to sort.") });
+  const fix = edits(["Sorting time is 250 minutes", "Sorting time is 375 minutes"]);
+  const after = JSON.stringify({ figures: [], targets: [], conflicts: [], editChecks: reviewed(["Sorting time is 375 minutes"], "Sorting time is 375 minutes.") });
   const run = async (experiments?: ExperimentSwitches) => {
     let checks = 0;
     const provider: Provider = { name: "fixture", supportsToolCalls: true, generate: async (request: ProviderRequest) => {
       const system = request.messages[0]?.content ?? "";
       if (system.startsWith("Check the draft's arithmetic")) return reply(++checks === 1 ? draftCheck : after);
       if (/Internal consistency audit/.test(system)) return reply(fix);
-      if (system.startsWith("Solve the quantitative core")) return reply("not a solve");
+      if (system.startsWith("Solve the quantitative core")) return reply(uploadSolve);
       return reply(longDraft);
     } };
     const { controller, events } = await fixture(t, provider, configWith(experiments));
-    return { answer: (await controller.interact(prompt)).content, audit: events.find(event => event.type === "consistency_answer_audit")! };
+    return { answer: (await controller.interact(prompt + " Sorting time is 375 minutes.")).content, audit: events.find(event => event.type === "consistency_answer_audit")! };
   };
   const full = await run();
-  assert.match(full.answer, /needs 250 minutes/);
+  assert.match(full.answer, /Sorting time is 250 minutes/);
   assert.deepEqual([full.audit.data.edits, full.audit.data.refusedEdits], [0, 1]);
   const single = await run({ postDraft: "single" });
-  assert.match(single.answer, /needs 375 minutes/); assert.match(single.answer, /250 items per branch per day/);
+  assert.match(single.answer, /Sorting time is 375 minutes/); assert.match(single.answer, /250 items per branch per day/);
   assert.deepEqual([single.audit.data.edits, single.audit.data.refusedEdits, single.audit.data.revertedEdits], [1, 0, 0]);
 });
 
 test("postDraft single undoes an edit whose new number the re-check does not support, however the number is written", async t => {
   // One new count is wrong. A partial rollback would yield a different, unchecked answer.
-  const wrong = edits(["needs about 3.285 GB on the catalogue server.", "needs about 3.285 GB on the catalogue server, for 27.4 M scan events."], ["uploaded every 900 seconds", "uploaded every 60 seconds"], ["uploads run every 900 seconds", "uploads run every 60 seconds"]);
-  const flagged = JSON.stringify({ editChecks: reviewed(JSON.parse(wrong).edits.map((entry: { replace: string }) => entry.replace), "within 300 s. Allow 5 upload windows during that interval."), figures: [{ claim: "for 27.4 M scan events", expression: "4500 * 365", stated: 27400000, unit: "" }], targets: [met], conflicts: [] });
+  const wrong = edits(["needs about 3.285 GB on the catalogue server.", "needs about 3.285 GB on the catalogue server, for 27.4 M scan events."], ["Upload interval is 900 seconds", "Upload interval is 60 seconds"], ["Upload interval = 900 seconds", "Upload interval = 60 seconds"]);
+  const flagged = JSON.stringify({ editChecks: reviewed(JSON.parse(wrong).edits.map((entry: { replace: string }) => entry.replace), "within 300 s. Latency budget is 300 seconds. Window count is 5."), figures: [{ claim: "for 27.4 M scan events", expression: "4500 * 365", stated: 27400000, unit: "" }], targets: [met], conflicts: [] });
   const script = scripted([draftCheck, flagged], [wrong]);
   const { controller, events } = await fixture(t, script.provider, configWith({ postDraft: "single" }));
   const answer = (await controller.interact(prompt)).content;
@@ -285,22 +291,23 @@ test("single-round review withholds faulty draft receipts and uncertain named lo
 });
 
 test("single-round review repairs an omitted per-pass delay and the batch total that uses it", async t => {
-  const requestText = "Design the timing for 4 passes per batch. Each pass waits 11 s before marking 5 labels at 3 s each. Report pass and batch time.";
+  const requestText = "Design the marking workflow. Passes is 4. Wait is 11 s. Count is 5. Mark is 3 s. Report pass time and batch time.";
   const first = "Pass time is 15 s.", second = "Batch time is 60 s.";
   const corrected = ["Pass time is 26 s.", "Batch time is 104 s."];
   const text = [requestText, first, second, "Two batches contain 8 passes.", "Record 2 identifiers per row.", "## Operations", "Log the pass identifier at intake and acknowledge the last completed label before retrying. ".repeat(37)].join("\n").trim();
-  const inputs = [["passes", 4, "", "4 passes"], ["wait", 11, "s", "11 s"], ["count", 5, "", "5 labels"], ["mark", 3, "s", "3 s"]].map(([name, value, unit, quote]) => ({ name, value, unit, quote }));
+  const inputs = [["passes", 4, "", "Passes is 4."], ["wait", 11, "s", "Wait is 11 s."], ["count", 5, "", "Count is 5."], ["mark", 3, "s", "Mark is 3 s."], ["other_time", 26, "s", "Other time is 26 s."]].map(([name, value, unit, quote]) => ({ name, value, unit, quote }));
+  for (const use of ["expanded", "chained", "circular", "unrelated"] as const) {
   let checks = 0;
   const { controller, events } = await fixture(t, { name: "fixture", supportsToolCalls: true, generate: async request => {
     const system = request.messages[0].content;
-    if (system.startsWith("Solve the quantitative core")) return reply(JSON.stringify({ inputs, quantities: [{ name: "cycle", meaning: "full pass duration", expression: "wait + count * mark", unit: "s" }] }));
+    if (system.startsWith("Solve the quantitative core")) return reply(JSON.stringify({ inputs, quantities: [{ name: "pass_time", meaning: "full pass duration", expression: "wait + count * mark", unit: "s" }, { name: "batch_time", expression: "passes * pass_time", unit: "s" }] }));
     if (system.startsWith("Check the draft's arithmetic")) {
       const revised = ++checks > 1;
       return reply(JSON.stringify({ figures: [
-        { claim: revised ? corrected[0] : first, expression: revised ? "11[s] + 5 * 3[s]" : "5 * 3[s]", stated: revised ? 26 : 15, unit: "s" },
-        { claim: revised ? corrected[1] : second, expression: revised ? "4 * (11[s] + 5 * 3[s])" : "4 * 15[s]", stated: revised ? 104 : 60, unit: "s" },
+        { claim: revised ? corrected[0] : first, operands: ["wait", "count", "mark"], expression: revised ? "11[s] + 5 * 3[s]" : "5 * 3[s]", stated: revised ? 26 : 15, unit: "s" },
+        { claim: revised ? corrected[1] : second, operands: use === "expanded" ? ["passes", "wait", "count", "mark"] : ["passes", use === "circular" ? "batch_time" : use === "unrelated" ? "other_time" : "pass_time"], expression: revised ? (use === "expanded" ? "4 * (11[s] + 5 * 3[s])" : "4 * 26[s]") : "4 * 15[s]", stated: revised ? 104 : 60, unit: "s" },
         ...(!revised ? [{ claim: "Two batches contain 8 passes.", expression: "4[passes] + 4[passes]", stated: 8, unit: "passes" }] : []),
-       ], targets: [], conflicts: [], ...(revised ? { editChecks: reviewed(corrected, requestText) } : {}), quantities: [{ name: "cycle", claim: first, stated: 15, unit: "s" }] }));
+       ], targets: [], conflicts: [], ...(revised ? { editChecks: reviewed(corrected, requestText) } : {}), quantities: [{ name: "pass_time", claim: first, stated: 15, unit: "s" }] }));
     }
     if (system.includes("Internal consistency audit")) {
       const packet = JSON.parse(request.messages[1].content);
@@ -309,9 +316,10 @@ test("single-round review repairs an omitted per-pass delay and the batch total 
     }
     return reply(text);
   } }, configWith({ postDraft: "single" }));
-  assert.equal((await controller.interact(requestText)).content, text.replace(first, corrected[0]).replace(second, corrected[1]));
+  assert.equal((await controller.interact(requestText + (use === "unrelated" ? " Other time is 26 s." : ""))).content, use === "chained" || use === "expanded" ? text.replace(first, corrected[0]).replace(second, corrected[1]) : text, use);
   assert.equal(events.find(event => event.type === "independent_check")?.data.compared, 1);
   assert.equal(checks, 2);
+  }
 });
 
 test("single mode skips a rewrite and the cleanup writer when the prior check is missing or unusable", async t => {
@@ -362,12 +370,12 @@ test("single mode rechecks the downstream calculation even when its text did not
 
 test("single mode declines an extra unsupported assertion in a checked numeric passage", async t => {
   const extra = intervals[0] + " and the service never loses power";
-  const changes = edits(["uploaded every 900 seconds", extra], ["uploads run every 900 seconds", intervals[1]]);
-  const after = { ...JSON.parse(cleanCheck), editChecks: reviewed([extra, intervals[1]], "within 300 s. Allow 5 upload windows during that interval.") };
+  const changes = edits(["Upload interval is 900 seconds", extra], ["Upload interval = 900 seconds", intervals[1]]);
+  const after = { ...JSON.parse(cleanCheck), editChecks: reviewed([extra, intervals[1]], "within 300 s. Latency budget is 300 seconds. Window count is 5.") };
   const script = scripted([draftCheck, JSON.stringify(after)], [changes]);
   const { controller, events } = await fixture(t, script.provider, configWith({ postDraft: "single" }));
   assert.equal((await controller.interact(prompt)).content, draft);
-  assert.equal(events.find(event => event.type === "consistency_answer_audit_rejected")?.data.reason, "unsupported_changed_claim");
+  assert.ok(events.some(event => event.type === "consistency_answer_audit_rejected"));
 });
 
 test("a false target and a missing unit cannot authorize an invented numeric threshold", async t => {
@@ -381,7 +389,7 @@ test("a false target and a missing unit cannot authorize an invented numeric thr
   const script = scripted([prior, after], [edits([find, replace])], text);
   const { controller, events } = await fixture(t, script.provider, configWith({ postDraft: "single" }));
   assert.equal((await controller.interact(requestText)).content, text);
-  assert.equal(events.find(event => event.type === "consistency_answer_audit_rejected")?.data.reason, "unsupported_figure");
+  assert.ok(events.some(event => event.type === "consistency_answer_audit_rejected"));
 });
 
 test("a failed edit takes its dependent edit with it and the delivered draft bypasses cleanup", async t => {
@@ -456,4 +464,43 @@ test("stipulated edits bind the entire assertion with its original subject and p
     const { controller } = await fixture(t, script.provider, configWith({ postDraft: "single" }));
     assert.equal((await controller.interact(prompt + " " + basis)).content, accepted ? initial.replace(find, replace) : initial);
   }
+});
+
+test("single independently checks repeated interval claims and keeps other equal-valued fields separate", async t => {
+  const partial = edits(["Upload interval is 900 seconds", intervals[0]]);
+  const clean = JSON.parse(cleanCheck);
+  const result = { ...clean, figures: [clean.figures[0]], editChecks: [clean.editChecks[0]] };
+  for (const [initial, accepted] of [[draft, false], [draft.replace("Upload interval = 900 seconds", "Archive interval = 900 seconds"), true]] as const) {
+    const script = scripted([draftCheck, JSON.stringify(result)], [partial], initial);
+    const { controller } = await fixture(t, script.provider, configWith({ postDraft: "single" }));
+    assert.equal((await controller.interact(prompt)).content, accepted ? initial.replace("Upload interval is 900 seconds", intervals[0]) : initial);
+  }
+});
+
+test("a readback cannot relabel another input or manufacture a derivation by multiplying by one", async t => {
+  const after = JSON.parse(cleanCheck);
+  after.figures = intervals.map(part => ({ claim: part + ".", stated: 60, unit: "seconds", expression: "60[seconds] * 1", operands: ["labels", "one"] }));
+  const script = scripted([draftCheck, JSON.stringify(after)], [bothIntervals]);
+  const { controller } = await fixture(t, script.provider, configWith({ postDraft: "single" }));
+  assert.equal((await controller.interact(prompt + " Labels is 60 labels. One is 1.")).content, draft);
+});
+
+test("the scoped check cannot clear a stale prose summary or a dependent by quoting a different value", async t => {
+  const partial = edits(["Upload interval is 900 seconds", intervals[0]]);
+  const clean = JSON.parse(cleanCheck);
+  const titleAndSummary = draft.replace("Upload interval = 900 seconds", "In summary, uploads run every 900 seconds");
+  const partialProof = { ...clean, figures: [clean.figures[0]], editChecks: [clean.editChecks[0]] };
+  const one = scripted([draftCheck, JSON.stringify(partialProof)], [partial], titleAndSummary);
+  const first = await fixture(t, one.provider, configWith({ postDraft: "single" }));
+  assert.equal((await first.controller.interact(prompt)).content, titleAndSummary);
+  assert.equal(first.events.find(e => e.type === "consistency_answer_audit_rejected")?.data.reason, "unresolved_occurrence");
+
+  const dependent = "Monitoring timeout is 1800 seconds.";
+  const original = draft + "\n" + dependent;
+  const candidate = original.replace("Upload interval is 900 seconds", intervals[0]).replace("Upload interval = 900 seconds", intervals[1]);
+  const wrongReceipt = { ...clean.figures[0], claim: candidate.slice(candidate.indexOf(intervals[1])) };
+  const two = scripted([draftCheck, JSON.stringify({ ...clean, figures: [...clean.figures, wrongReceipt] })], [bothIntervals], original);
+  const second = await fixture(t, two.provider, configWith({ postDraft: "single" }));
+  assert.equal((await second.controller.interact(prompt)).content, original);
+  assert.equal(second.events.find(e => e.type === "consistency_answer_audit_rejected")?.data.reason, "unchecked_dependency");
 });

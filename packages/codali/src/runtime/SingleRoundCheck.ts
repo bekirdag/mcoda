@@ -59,27 +59,11 @@ export function singleRoundLookup(solve: IndependentSolve, found: DraftQuantity[
   return { ...solve, quantities: solve.quantities.filter(comparable) };
 }
 
-export const SINGLE_RECHECK_PROMPT = `Check the draft's arithmetic and consistency after a scoped edit. Return only JSON. For each calculation give claim (exact quote), expression (arithmetic with physical or counted units in square brackets on its inputs), stated (the value written in the passage), and unit (the result unit copied from the passage). For each conflict give first and second (exact statements) and why.
+export const SINGLE_SOLVE_NOTE = `
+Use names that match the request's explicit field labels ("Pass time" is pass_time). Quote each complete input declaration, including its subject and unit. For textual stipulations return a readbacks list of complete, verbatim request statements assigning a named field. For calculations give formulas over named inputs or other named quantities.`;
+export const SINGLE_RECHECK_PROMPT = `Check the draft's arithmetic and consistency after a scoped edit. Return only JSON. For each calculation give claim (exact quote), expression (arithmetic with physical or counted units in square brackets on its inputs), stated (the value written in the passage), and unit (the result unit copied from the passage). For each calculated result copy its complete labeled assertion as claim. Add operands, the ordered list of independent input or quantity names for the numeric literals in expression. Expanded or chained formulas may be used; recheck every intermediate quantity you use. For each conflict give first and second (exact statements) and why.
 Recheck only these edits, their dependencies (including conclusions and repeated mentions), and any conflicting occurrences. Each numbered edit needs one editChecks entry. Copy its complete replacement into passage. Set supported true only if EVERY changed assertion follows from the request or unchanged facts and the rest of the answer still agrees. Give basis as an exact supporting quote from the request or the original unchanged text, and explain the inference briefly in reason. Preserve the wording of calculations when substituting corrected numbers. Use a directly quoted basis for changes to other assertions. List exact quotes of dependent or repeated claims elsewhere in dependents, or [] if none. Recompute each changed number and each dependent calculation in figures, with the exact passage as claim and units on the operands. For a stipulated value, quote the stipulation in basis. Include each still-present possibleDependentClaims passage in figures even if its value stayed the same. Return conflicts relevant to the edits only, including ones between two unchanged passages that now conflict. Return valid JSON with figures, conflicts and editChecks. Example entry shape: {"edit":0,"passage":"...","supported":true,"basis":"...","reason":"...","dependents":[]}. If support or coverage is uncertain, mark the edit unsupported.`;
 
-
-/** A previous derivation that consumes a removed value is a candidate for
- * rechecking. Equal numbers nominate a passage; only its own recalculation
- * can decide its fate. Include downstream derivations and keep their identity. */
-export function possibleDependents(previous: AnswerCheck, edits: AnswerEdit[], revised: string): string[] {
-  const changed = new Set(edits.flatMap(edit => numberValues(edit.find).filter(n => !numberValues(edit.replace).includes(n))));
-  const required = new Set<string>();
-  let count = -1;
-  while (count !== changed.size) {
-    count = changed.size;
-    for (const figure of previous.figures) {
-      if (!numberValues(figure.expression.replace(/\[[^\]]*\]/gu, "")).some(n => changed.has(n))) continue;
-      changed.add(figure.stated);
-      if (revised.includes(figure.claim)) required.add(figure.claim);
-    }
-  }
-  return [...required];
-}
 
 function parsedObject(raw: string): Record<string, unknown> | undefined {
   try {
@@ -120,30 +104,163 @@ function stipulated(original: string, revised: string, edit: AnswerEdit, request
   return !!from && !!to && from.key === to.key && old.replace(edit.find, edit.replace) === next;
 }
 
-const wordsWithNumberSlots = (text: string): string => text.replace(numericToken, "#").replace(/\s+/gu, " ").trim();
+const scalarToken = /^(?<value>-?(?:\d+(?:,\d{3})*(?:\.\d+)?|\.\d+)(?:e[-+]?\d+)?)(?:\s+(?<unit>[a-z%][a-z0-9%/ -]*))?$/iu;
+function scalar(field: Readback) {
+  const match = scalarToken.exec(field.value);
+  return match?.groups && { value: Number(match.groups.value.replace(/,/gu, "")), unit: match.groups.unit ?? "" };
+}
 
-/** Check each changed clause. A recalculation can support a numeric replacement
- * within the same statement. A different assertion needs a quoted basis. */
-function unsupportedClause(edit: AnswerEdit): boolean {
-  const clauses = (text: string) => text.split(/(?:[;\n]+|(?<=[.!?])\s+|\s+(?:and|but|so|therefore)\s+)/iu).map(part => part.trim()).filter(Boolean);
-  const original = clauses(edit.find), replacement = clauses(edit.replace);
-  if (replacement.length < original.length) return true;
-  return replacement.some((clause, index) => {
-    if (clause === original[index]) return false;
-    return !original[index] || !numberValues(clause).length || wordsWithNumberSlots(original[index]) !== wordsWithNumberSlots(clause);
+function formula(expression: string, resolve: (name: string) => string | undefined): string | undefined {
+  const source = expression.replace(/\s+/gu, "");
+  const tokens = source.match(/[a-z_][a-z_0-9]*|[()+*/-]/giu) ?? [];
+  if (tokens.join("") !== source || tokens.length > 150) return undefined;
+  let pos = 0;
+  const term = (): string | undefined => {
+    const next = tokens[pos++];
+    if (next !== "(") return next && resolve(next);
+    const inside = sum(0);
+    return tokens[pos++] === ")" ? inside : undefined;
+  };
+  const sum = (min: number): string | undefined => {
+    let left = term();
+    while (left && pos < tokens.length) {
+      const op = tokens[pos], level = op === "*" || op === "/" ? 2 : op === "+" || op === "-" ? 1 : 0;
+      if (!level || level < min) break;
+      pos++;
+      const right = sum(level + 1);
+      if (!right) return undefined;
+      left = `(${left}${op}${right})`;
+    }
+    return left;
+  };
+  const tree = sum(0);
+  return pos === tokens.length ? tree : undefined;
+}
+
+type Receipt = FigureResult & { operands: string[] };
+
+/** Each leaf in a candidate formula names either an identified input of the
+ * independent solve, or another checked result. Magnitudes are never identities. */
+function namedReceipts(solve: IndependentSolve, request: string, revised: string, raw: unknown[], fresh: AnswerCheck): Set<string> {
+  const fields = statements(request).map(readback).filter((f): f is Readback => !!f);
+  const inputs = new Map(solve.inputs.flatMap(input => {
+    const matches = fields.filter(field => field.key === identity(input.name));
+    const field = matches[0], value = field && scalar(field);
+    return matches.length === 1 && !input.assumed && field.text === input.quote && value && value.value === input.value && value.unit === (input.unit ?? "")
+      ? [[input.name, input] as const] : [];
+  }));
+  const quantities = new Map(solve.quantities.flatMap(q => q.value !== undefined && !q.countsDisagree && q.alternative === undefined ? [[q.name, q] as const] : []));
+  const receipts = fresh.figures.flatMap((f, index) => {
+    const field = readback(f.claim), value = field && scalar(field);
+    const operands = (raw[index] as { operands?: unknown } | null)?.operands;
+    return field && value && value.value === f.stated && value.unit === (f.unit ?? "") && statements(revised).includes(f.claim)
+      && Array.isArray(operands) && operands.length && operands.every(n => typeof n === "string")
+      ? [{ ...f, operands } as Receipt] : [];
+  });
+  const result = new Set<string>();
+  for (const q of quantities.values()) {
+    const memo = new Map<string, string>();
+    const expand = (name: string, path = new Set<string>()): string | undefined => {
+      if (inputs.has(name)) return name;
+      if (path.has(name)) return undefined;
+      const cached = memo.get(name);
+      if (cached) return cached;
+      const expression = quantities.get(name)?.expression;
+      const tree = expression && formula(expression, operand => expand(operand, new Set([...path, name])));
+      if (tree && tree.length <= 2048) { memo.set(name, tree); return tree; }
+      return undefined;
+    };
+    const expected = expand(q.name);
+    if (!expected) continue;
+    // A later quantity may precede the receipt it uses. Verify the graph by
+    // recursion, refusing every cycle and any readback for a different field.
+    const verified = new Map<string, boolean>();
+    const verify = (name: string, path: Set<string>): boolean => {
+      if (path.has(name)) return false;
+      if (verified.has(name)) return verified.get(name)!;
+      const quantity = quantities.get(name);
+      if (!quantity) return false;
+      const wanted = expand(name);
+      if (!wanted) return false;
+      const reachable = new Set<string>();
+      const visit = (ref: string) => {
+        if (reachable.has(ref)) return;
+        reachable.add(ref);
+        quantities.get(ref)?.expression.match(/[a-z_][a-z_0-9]*/giu)?.forEach(visit);
+      };
+      visit(name);
+      const matches = receipts.filter(r => readback(r.claim)?.key === identity(name));
+      if (!matches.length) return false;
+      const valid = matches.every(r => {
+        if (r.error || !r.matches || r.normalised || r.suspect || (quantity.unit ?? "") !== (r.unit ?? "") || !equalValue(quantity.value!, r.stated)) return false;
+        let index = 0, ok = true;
+        const symbolic = r.expression.replace(/(?:\d+(?:,\d{3})*(?:\.\d+)?|\.\d+)(?:e[-+]?\d+)?(?:\s*\[([^\]]+)\])?/giu, (literal, unit: string | undefined) => {
+          const ref = r.operands[index++], input = inputs.get(ref), other = quantities.get(ref);
+          const value = Number(literal.split("[")[0].trim().replace(/,/gu, ""));
+          if (!reachable.has(ref) || ref === name || !(input || other) || (unit ?? "") !== (input?.unit ?? other?.unit ?? "")
+            || !equalValue(value, input?.value ?? other?.value ?? NaN) || (!input && !verify(ref, new Set([...path, name])))) ok = false;
+          return ref ?? "?";
+        });
+        return ok && index === r.operands.length && formula(symbolic, ref => expand(ref)) === wanted;
+      });
+      verified.set(name, valid);
+      if (valid) matches.forEach(r => result.add(r.claim));
+      return valid;
+    };
+    verify(q.name, new Set());
+  }
+  return result;
+}
+const equalValue = (a: number, b: number): boolean => Math.abs(a - b) <= 1e-9 * Math.max(1, Math.abs(a), Math.abs(b));
+
+function editedFields(original: string, revised: string, edits: AnswerEdit[]) {
+  return edits.map(edit => {
+    const old = surrounding(original, edit.find), next = surrounding(revised, edit.replace);
+    const from = old && readback(old), to = next && readback(next);
+    return from && to && from.key === to.key && old!.replace(edit.find, edit.replace) === next ? { from, to } : undefined;
+  });
+}
+
+/** Follow names in the independent formulas, not coincidentally equal operands.
+ * Include each affected result still stated in the candidate under its own label. */
+export function possibleDependents(original: string, revised: string, edits: AnswerEdit[], solve?: IndependentSolve): string[] {
+  const changed = new Set(editedFields(original, revised, edits).flatMap(pair => pair ? [pair.from.key] : []));
+  const downstream = new Set<string>();
+  for (let size = -1; size !== changed.size;) {
+    size = changed.size;
+    for (const quantity of solve?.quantities ?? []) {
+      const references = quantity.expression.match(/[a-z_][a-z0-9_]*/giu) ?? [];
+      if (!references.some(ref => changed.has(identity(ref)))) continue;
+      downstream.add(identity(quantity.name));
+      changed.add(identity(quantity.name));
+    }
+  }
+  return statements(revised).filter(s => downstream.has(readback(s)?.key ?? ""));
+}
+
+function staleOccurrence(from: Readback, to: Readback, text: string): boolean {
+  const old = scalar(from);
+  return statements(text).some(statement => {
+    const field = readback(statement);
+    if (field?.key === to.key) return field.value !== to.value;
+    if (!old || field) return false;
+    // Unlabelled prose cannot disambiguate a surviving old value in the same
+    // unit. Explicit declarations of a different field stay independent.
+    return !!old.unit && quotesValue(statement, old.value, old.unit);
   });
 }
 
 export function singleRevisionDefect(raw: string, fresh: AnswerCheck, request: string, original: string, revised: string,
-  edits: AnswerEdit[], required: string[]): string | undefined {
+  edits: AnswerEdit[], required: string[], solve?: IndependentSolve, previous?: AnswerCheck): string | undefined {
   const data = parsedObject(raw);
   if (!data || !Array.isArray(data.figures) || !Array.isArray(data.conflicts) || !Array.isArray(data.editChecks)
     || data.editChecks.length !== edits.length) return "incomplete_edit_check";
   // Malformed or unanchored conflicts cannot be parsed away to clear a candidate.
   if (data.conflicts.length || fresh.conflicts.length) return "unresolved_conflict";
+  const proven = solve ? namedReceipts(solve, request, revised, data.figures, fresh) : new Set<string>();
   const checked = fresh.figures.filter(f => f.matches && !f.error);
   if (checked.length !== fresh.figures.length || data.figures.length !== checked.length) return "unsupported_figure";
-  if (required.some(claim => !checked.some(f => f.claim.includes(claim)))) return "unchecked_dependency";
+  if (required.some(claim => !proven.has(claim))) return "unchecked_dependency";
 
   for (const [index, edit] of edits.entries()) {
     const row = data.editChecks.find(entry => entry && entry.edit === index);
@@ -153,28 +270,19 @@ export function singleRevisionDefect(raw: string, fresh: AnswerCheck, request: s
     const fromRequest = request.includes(row.basis);
     if (!fromRequest && (!original.includes(row.basis) || !revised.includes(row.basis)
       || edits.some(change => change.find.includes(row.basis) || change.replace.includes(row.basis)))) return "unanchored_basis";
+    const pair = editedFields(original, revised, [edit])[0];
+    if (!pair) return "unsupported_changed_claim";
+    if (staleOccurrence(pair.from, pair.to, revised)) return "unresolved_occurrence";
+    if (previous?.conflicts.some(c => [c.first, c.second].every(side => revised.includes(side)) &&
+      [c.first, c.second].some(side => identity(side).includes(pair.to.key)))) return "unresolved_conflict";
     const given = stipulated(original, revised, edit, request, row.basis);
-    if (!given && unsupportedClause(edit)) return "unsupported_changed_claim";
+    if (!given && (!scalar(pair.from) || !scalar(pair.to))) return "unsupported_changed_claim";
     for (const claim of row.dependents) {
       if (typeof claim !== "string" || claim.trim().length < 4 || !revised.includes(claim)) return "unchecked_dependency";
-      if (numberValues(claim).length && !checked.some(f => f.claim.includes(claim) || claim.includes(f.claim))
+      if (numberValues(claim).length && !proven.has(claim)
         && !edits.some(other => other.replace === claim)) return "unchecked_dependency";
     }
-    // Each number in an edited passage must have a receipt in this very passage, or the request
-    // must stipulate this passage itself. A matching value elsewhere cannot clear it.
-    const replacement = edit.replace;
-    const tokens = [...replacement.matchAll(numericToken)];
-    for (const token of tokens) {
-      const value = Number(token[0].replace(/,/gu, ""));
-      if (given) continue;
-      const covered = checked.some(figure => {
-        if (figure.stated !== value || revised.indexOf(figure.claim) !== revised.lastIndexOf(figure.claim)) return false;
-        if (figure.claim.includes(replacement)) return true;
-        const position = replacement.indexOf(figure.claim);
-        return position >= 0 && token.index! >= position && token.index! + token[0].length <= position + figure.claim.length;
-      });
-      if (!covered) return "unchecked_changed_value";
-    }
+    if (!given && !proven.has(pair.to.text)) return "unchecked_changed_value";
   }
   return undefined;
 }

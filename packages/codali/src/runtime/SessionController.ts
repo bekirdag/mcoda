@@ -54,7 +54,7 @@ import { ToolRegistry, toolDescriptorFor } from "../tools/ToolRegistry.js";
 import { createCalculatorTool } from "../tools/calculation/CalculatorTool.js";
 import { checkAnswer, FIGURE_EXTRACTION_PROMPT, numberValues, RECHECK_FOCUS_NOTE, squash, type AnswerCheck } from "./FigureCheck.js";
 import { compareWithDraft, DISAGREEMENT_RATIO, INDEPENDENT_SOLVE_PROMPT, parseDraftQuantities, parseIndependentSolve, QUANTITY_LOOKUP_RULE, unusedInputs, type Disagreement, type IndependentSolve, type SolvedInput, type SolvedQuantity } from "./IndependentSolve.js";
-import { completeSingleExtraction, possibleDependents, SINGLE_RECHECK_PROMPT, singleRevisionDefect, singleRoundCheck, singleRoundLookup } from "./SingleRoundCheck.js";
+import { completeSingleExtraction, possibleDependents, SINGLE_SOLVE_NOTE, SINGLE_RECHECK_PROMPT, singleRevisionDefect, singleRoundCheck, singleRoundLookup } from "./SingleRoundCheck.js";
 import { carryForward, droppedProtected, editChangesProtected, editsToRevert, flaggedFigures, introducedFailures, openIssues, protectedFigures, stillProtected, withoutReverted } from "./AuditGuards.js";
 import { applyAnswerEdits, EDIT_FORMAT_RULE, endsInsideMarkup, parseAnswerEditList, structureLoss, type AnswerEdit } from "./AnswerEdits.js";
 import { SELF_CORRECTION_FIX_PROMPT, SELF_CORRECTION_NOTE, selfCorrections } from "./SelfCorrection.js";
@@ -3009,12 +3009,12 @@ export class SessionController {
       const { passages, removedValues } = editScope(edits);
       return (passages.length > 0 || removedValues.length > 0) && passages.join("").length < text.length * 0.5;
     };
-    const answerCheck = async (text: string, pass: number, focus?: { edits: AnswerEdit[]; previous: AnswerCheck | undefined; previousText: string }, lookup: SolvedQuantity[] = []): Promise<(AnswerCheck & { quantities?: ReturnType<typeof parseDraftQuantities>; revisionDefect?: string }) | undefined> => {
+    const answerCheck = async (text: string, pass: number, focus?: { edits: AnswerEdit[]; previous: AnswerCheck | undefined; previousText: string }, lookup: SolvedQuantity[] = [], solve?: IndependentSolve): Promise<(AnswerCheck & { quantities?: ReturnType<typeof parseDraftQuantities>; revisionDefect?: string }) | undefined> => {
       if (!checkableFigures(text)) return undefined;
       const { passages, removedValues } = editScope(focus?.edits ?? []);
       const focused = !!focus?.previous && editsAreScoped(focus.edits, text);
       const singleFocus = postDraft === "single" && focus && focused ? focus : undefined;
-      const required = singleFocus ? possibleDependents(singleFocus.previous!, singleFocus.edits, text) : [];
+      const required = singleFocus ? possibleDependents(singleFocus.previousText, text, singleFocus.edits, solve) : [];
       const request: ProviderRequest = { messages: [
         { role: "system", content: singleFocus ? SINGLE_RECHECK_PROMPT : `${FIGURE_EXTRACTION_PROMPT}${focused ? RECHECK_FOCUS_NOTE : ""}${lookup.length ? QUANTITY_LOOKUP_RULE : ""}` },
         { role: "user", content: JSON.stringify({ request: prompt, draft: text, ...(focused ? { changedPassages: passages, removedValues: [...new Set(removedValues)] } : {}), ...(singleFocus ? { edits: singleFocus.edits.map(({ find, replace }, edit) => ({ edit, find, replace })), possibleDependentClaims: required } : {}), ...(lookup.length ? { quantities: lookup.map(({ name, meaning, unit }) => ({ name, meaning, ...(unit ? { unit } : {}) })) } : {}) }) },
@@ -3026,8 +3026,8 @@ export class SessionController {
       if (postDraft === "single" && ((response.toolCalls ?? response.message.toolCalls ?? []).length
         || !completeSingleExtraction(response.message.content))) return undefined;
       const extracted = checkAnswer(response.message.content, text, prompt);
-      const fresh = postDraft === "single" ? singleRoundCheck(extracted, text, prompt, focus?.previousText) : extracted;
-      const revisionDefect = singleFocus && singleRevisionDefect(response.message.content, fresh, prompt, singleFocus.previousText, text, singleFocus.edits, required);
+      const fresh = postDraft === "single" ? singleFocus ? extracted : singleRoundCheck(extracted, text, prompt, focus?.previousText) : extracted;
+      const revisionDefect = singleFocus && singleRevisionDefect(response.message.content, fresh, prompt, singleFocus.previousText, text, singleFocus.edits, required, solve, singleFocus.previous);
       const check = { ...(revisionDefect ? { revisionDefect } : {}), ...(focused && !singleFocus ? carryForward(fresh, focus!.previous, focus!.previousText, text, focus!.edits) : fresh), ...(lookup.length ? { quantities: parseDraftQuantities(response.message.content, text) } : {}) };
       await this.emit("figure_check", { pass, figures: check.figures.length, mismatches: check.figures.filter(result => !result.matches).length,
         normalised: check.figures.filter(result => result.normalised).length, ...(focused ? { focused: true, extracted: fresh.figures.length } : {}),
@@ -3066,7 +3066,7 @@ export class SessionController {
       // solve), the solve's result would be dropped, so it is not run.
       if (!checkableFigures(draft)) { await this.emit("independent_solve_skipped", { reason: "draft_figures" }, false); return undefined; }
       const request: ProviderRequest = { messages: [
-        { role: "system", content: INDEPENDENT_SOLVE_PROMPT },
+        { role: "system", content: INDEPENDENT_SOLVE_PROMPT + (postDraft === "single" ? SINGLE_SOLVE_NOTE : "") },
         { role: "user", content: JSON.stringify({ request: prompt }) },
       ], toolChoice: "none", maxTokens: Math.min(limits.maxOutputTokens, 8192), temperature: 0, signal };
       const checkRequest: ProviderRequest = { messages: [
@@ -3206,7 +3206,7 @@ export class SessionController {
         let revised = outcome.text, reverted = 0;
         const refused = outcome.skipped.filter(item => item.reason.startsWith("confirmed_figure")).length;
         // Re-check the revised text while time remains and undo what the audit broke.
-        const after = revised !== text ? await answerCheck(revised, round + 1, outcome.mode === "edits" ? { edits: outcome.applied, previous: check, previousText: text } : undefined) : undefined;
+        const after = revised !== text ? await answerCheck(revised, round + 1, outcome.mode === "edits" ? { edits: outcome.applied, previous: check, previousText: text } : undefined, [], solve) : undefined;
         let standing = after;
         // One round only: edits no re-check looked at are not delivered.
         if (single && !after && revised !== text) {
