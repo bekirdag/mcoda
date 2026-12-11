@@ -2922,3 +2922,37 @@ test("a research answer's audit runs bounded by the time left instead of being s
   assert.ok(events.some(event => event.type === "research_answer_audit_bounded"));
   assert.ok(!events.some(event => event.type === "research_answer_audit_skipped"));
 });
+
+test("an interrupted browser intent is qualified on first and subsequent resume", async t => {
+  const prompt = "Research the harbour depth and cite the inspection.";
+  const source = "https://survey.example/harbour/sounding-18", interrupted = "https://survey.example/harbour/sounding/18";
+  const passage = "The June survey at Marker S18 measured a navigable depth of 34 metres below the western approach.";
+  const draft = "“" + passage + "” (" + interrupted + ").";
+  const run = async (resumes: number) => {
+    const config = structuredClone(base);
+    config.interaction = { strategy: "adaptive", experiments: { researchAudit: false }, maxModelCalls: 8, maxTotalTokens: 120000 };
+    const options = { name: "fixture", supportsToolCalls: true, generate: async () => reply(draft) };
+    const { controller, root, storage } = await fixture(t, options, config);
+    const metadata = await controller.store.createSession({ repoRoot: root, task: prompt, kind: "conversation" });
+    const sessionId = metadata.sessionId;
+    const receipt = { id: "read-receipt", tool: "browser_open", status: "success", args: { url: source }, at: new Date().toISOString(), inputHashes: {}, output: JSON.stringify({ url: source, content: passage, httpStatus: 200 }) };
+    const records = [
+      { type: "interaction_request", data: { prompt } },
+      { type: "tool_receipt", data: { receipt } },
+      { type: "research_evidence", data: { packet: { source, tool: "browser_open", passage } } },
+      { type: "tool_intent", data: { receipt: { ...receipt, id: "interrupted-receipt", status: "pending", args: { url: interrupted }, output: undefined } } },
+    ];
+    for (const [i, e] of records.entries()) await controller.store.appendTranscript(sessionId, { type: "note", data: { event: {
+      ...e, sequence: i + 1, schemaVersion: 1, sessionId, id: String(i), at: receipt.at } } });
+    let client = controller;
+    for (let n = 0; n < resumes; n++) {
+      client = new SessionController({ workspaceRoot: root, storageRoot: storage, provider: options, resolved: { config, hash: orchestrationHash(config), source: "test" },
+        docdex: false, workingStyle: false, userInstructionsPath: false });
+      await client.resume(sessionId);
+    }
+    return (await client.continueInteraction()).content;
+  };
+  const first = await run(1), second = await run(2);
+  assert.equal(first, second);
+  assert.ok(first.includes(interrupted + " (link not opened in this session)"));
+});

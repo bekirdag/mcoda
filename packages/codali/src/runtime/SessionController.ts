@@ -937,6 +937,7 @@ export class SessionController {
     const transcript = await this.store.readTranscript(id);
     this.sequence = 0;
     this.gate.clearGrants();
+    const receiptOwners = new Map<string, CitationProvenance | undefined>();
     let continuing = false;
     for (const item of transcript) {
       const event = item.data.event as SessionEvent | undefined;
@@ -956,10 +957,16 @@ export class SessionController {
         if (!continuing || this.unfinished?.prompt !== event.data.prompt) this.unfinished = { prompt: event.data.prompt, evidence: [], citations: new CitationProvenance() };
         continuing = false;
       }
-      if (event.type === "tool_receipt" && this.unfinished) {
+      if (event.type === "tool_intent") {
+        const receipt = event.data.receipt as unknown as InvocationReceipt;
+        receiptOwners.set(receipt.id, this.unfinished?.citations);
+      }
+      if (event.type === "tool_receipt") {
         const receipt = event.data.receipt as unknown as InvocationReceipt;
         const archived = receipt.sourceSha256 && this.contextArchive.get(receipt.sourceSha256)?.content;
-        this.unfinished.citations.observe({ ...receipt, output: archived || receipt.output });
+        const owner = receiptOwners.has(receipt.id) ? receiptOwners.get(receipt.id) : this.unfinished?.citations;
+        owner?.observe({ ...receipt, output: archived || receipt.output });
+        if (receipt.status !== "pending") receiptOwners.delete(receipt.id);
       }
       if (event.type === "interaction_failed" && event.data.resumable === false) this.unfinished = undefined;
       if (event.type === "research_evidence" && this.unfinished && event.data.packet && typeof event.data.packet === "object") this.unfinished.evidence.push(event.data.packet as ResearchPacket);
@@ -988,6 +995,7 @@ export class SessionController {
       if (!tool?.readOnly && !shellRead) continue;
       const updated = { ...receipt, status: "failed" as const, output: "Interrupted: the process ended before this read-only operation finished. Nothing was changed; repeat it if it is still needed." };
       this.receipts.set(receipt.id, updated); await this.emit("tool_receipt", { receipt: updated }); await this.clearFence(receipt.id);
+      receiptOwners.get(receipt.id)?.observe(updated);
       interrupted.push(receipt.id);
     }
     await this.emit("session_resumed", { goalRevision: this.state?.goalRevision, unresolvedInvocations: [...this.receipts.values()].filter(r => r.status === "pending").map(r => r.id), interruptedReads: interrupted });
