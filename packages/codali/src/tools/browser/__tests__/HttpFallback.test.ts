@@ -153,3 +153,17 @@ test("a browser that cannot start does not stop the page from being read", async
   assert.match(data.content, /The register reopened on 3 March 2026/);
   assert.match(data.sourceNotice, /browser could not load this page/);
 });
+
+test("direct HTML receipts resolve one genuine canonical declaration against the document base", async () => {
+  const url = "https://harbour.example/archive/page";
+  const head = '<base href="/record/"><link rel="canonical" href="edition?x=1&amp;y=2">';
+  for (const [extra, expected] of [
+    ["", "https://harbour.example/record/edition?x=1&y=2"],
+    ['<link rel="canonical" href="other">', undefined],
+  ] as const) {
+    const html = '<html><head><script>const ignored = "<link rel=canonical href=/fake>";</script>' +
+      head + extra + '</head><body><link rel="canonical" href="/body">A document.</body></html>';
+    const page = await captureDirect(url, "main", undefined, { fetcher: async () => new Response(html, { headers: { "content-type": "text/html" } }) });
+    assert.equal(page.canonicalUrl, expected);
+  }
+});

@@ -101,12 +101,75 @@ const firstBlock = (html: string, tag: string): string | undefined => {
   return start >= 0 && close > start ? html.slice(start + 1, close) : undefined;
 };
 
+/** Read head metadata without executing HTML or accepting declarations from
+ * page text, scripts, comments, templates, or the body. Unfinished heads and
+ * ambiguous declarations provide no canonical identity. */
+function htmlCanonical(html: string, documentUrl: string): string | undefined {
+  const head = html.slice(0, 65536), lower = head.toLowerCase();
+  const tag = /<\s*(\/?)([a-z][\w:-]*)((?:[^"'<>]|"[^"]*"|'[^']*')*)>/iy;
+  let at = 0, base: string | undefined;
+  const canonical: string[] = [];
+  while (at < head.length) {
+    const start = head.indexOf("<", at);
+    if (start < 0 || head.slice(at, start).trim()) return;
+    if (head.startsWith("<!--", start)) {
+      const end = head.indexOf("-->", start + 4);
+      if (end < 0) return;
+      at = end + 3; continue;
+    }
+    if (lower.startsWith("<!doctype ", start)) {
+      const end = head.indexOf(">", start + 10);
+      if (end < 0) return;
+      at = end + 1; continue;
+    }
+    tag.lastIndex = start;
+    const m = tag.exec(head);
+    if (!m) return;
+    at = tag.lastIndex;
+    const name = m[2].toLowerCase();
+    if (m[1] || !["html", "head", "base", "link", "meta", "title", "style", "script", "noscript", "template"].includes(name)) {
+      if (m[1] && name !== "head") return;
+      break;
+    }
+    if (["title", "style", "script", "noscript", "template"].includes(name)) {
+      // Inert templates can contain arbitrary nested markup. Ignore a head
+      // containing one if the boundary cannot be established unambiguously.
+      if (name === "template") return;
+      const close = lower.indexOf("</" + name + ">", at);
+      if (close < 0) return;
+      at = close + name.length + 3; continue;
+    }
+    if (name !== "base" && name !== "link") continue;
+    const attrs = new Map<string, string>();
+    const attribute = /\s+([^\s"'=<>/]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>\x60]+)))?/gy;
+    let part: RegExpExecArray | null;
+    while ((part = attribute.exec(m[3]))) {
+      const key = part[1].toLowerCase();
+      if (!attrs.has(key)) attrs.set(key, decodeEntities(part[2] ?? part[3] ?? part[4] ?? ""));
+    }
+    const href = attrs.get("href");
+    if (href === undefined) continue;
+    if (name === "base") base ??= href;
+    else if (attrs.get("rel")?.toLowerCase().split(/\s+/).includes("canonical")) canonical.push(href);
+  }
+  // A head cut off by the processing bound might contain a competing declaration.
+  if (at >= head.length && head.length < html.length || !canonical.length) return;
+  try {
+    const baseUrl = new URL(base ?? documentUrl, documentUrl);
+    const declarations = new Set(canonical.map(href => new URL(href, baseUrl).href));
+    if (declarations.size !== 1) return;
+    const url = new URL([...declarations][0]);
+    if (["https:", "http:"].includes(url.protocol) && !url.username && !url.password && url.href.length <= 1000) return url.href;
+  } catch { /* Invalid or unusable document identity. */ }
+}
+
 /** Readable text of an HTML document without running it: headings keep the
  * marker the snapshot reader navigates by, links are listed once at the end.
  * Every pattern here is bounded or anchored on a single character class, so
  * hostile markup costs time in proportion to its length, not its square. */
-export function htmlToText(html: string, baseUrl: string, scope: "main" | "page" = "main"): { title: string; content: string; scope: "main" | "page" } {
+export function htmlToText(html: string, baseUrl: string, scope: "main" | "page" = "main"): { title: string; content: string; scope: "main" | "page"; canonicalUrl?: string } {
   html = html.slice(0, MAX_HTML_CHARS);
+  const canonicalUrl = htmlCanonical(html, baseUrl);
   const title = decodeEntities(/<title[^>]{0,200}>([^<]{0,500})/i.exec(html.slice(0, 20000))?.[1] ?? "").replace(/\s+/g, " ").trim();
   let body = stripBlocks(html.replace(/<!--/g, "<codalicomment>").replace(/-->/g, "</codalicomment>"), ["codalicomment", "script", "style", "noscript", "svg", "template", "head", "iframe"]);
   let used: "main" | "page" = "page";
@@ -144,7 +207,7 @@ export function htmlToText(html: string, baseUrl: string, scope: "main" | "page"
       return clean ? `- heading ${JSON.stringify(clean)} [level=${level}]` : "";
     }).replace(/[\u0001-\u0003]\d?/g, " ")
     .replace(/[ \t\f\v\u00a0]+/g, " ").replace(/ \|? ?\n ?/g, "\n").replace(/\n /g, "\n").replace(/\n{3,}/g, "\n\n").trim();
-  return { title, scope: used, content: text && links.length ? `${text}\n\nSource links (first 128, bounded; not additional retrieved evidence):\n${links.join("\n").slice(0, 16000)}` : text };
+  return { title, ...(canonicalUrl ? { canonicalUrl } : {}), scope: used, content: text && links.length ? `${text}\n\nSource links (first 128, bounded; not additional retrieved evidence):\n${links.join("\n").slice(0, 16000)}` : text };
 }
 
 const PDF_SCRIPT = `import sys, json

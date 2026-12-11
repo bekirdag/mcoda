@@ -165,7 +165,7 @@ export async function captureDirect(url: string, scope: "main" | "page", signal?
   }
   const text = decodeBody(response.body, response.contentType);
   const converted = /html|xml/i.test(response.contentType ?? "") || /<html[\s>]/i.test(text.slice(0, 2000)) ? htmlToText(text, response.url, scope) : { title: "", content: text.trim(), scope: "page" as const };
-  return { ...base, title: converted.title.slice(0, 1000), scope: converted.scope, format: "http_text", content: converted.content.slice(0, 1000000), truncated: response.truncated || converted.content.length > 1000000 };
+  return { ...base, ...(converted.canonicalUrl ? { canonicalUrl: converted.canonicalUrl } : {}), title: converted.title.slice(0, 1000), scope: converted.scope, format: "http_text", content: converted.content.slice(0, 1000000), truncated: response.truncated || converted.content.length > 1000000 };
 }
 
 /** Where a snapshot's link list starts and how many links it holds (the list is appended after the page's text). */
