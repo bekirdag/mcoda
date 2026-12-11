@@ -54,6 +54,7 @@ import { ToolRegistry, toolDescriptorFor } from "../tools/ToolRegistry.js";
 import { createCalculatorTool } from "../tools/calculation/CalculatorTool.js";
 import { checkAnswer, FIGURE_EXTRACTION_PROMPT, numberValues, RECHECK_FOCUS_NOTE, squash, type AnswerCheck } from "./FigureCheck.js";
 import { compareWithDraft, DISAGREEMENT_RATIO, INDEPENDENT_SOLVE_PROMPT, parseDraftQuantities, parseIndependentSolve, QUANTITY_LOOKUP_RULE, unusedInputs, type Disagreement, type IndependentSolve, type SolvedInput, type SolvedQuantity } from "./IndependentSolve.js";
+import { singleRoundCheck, singleRoundLookup } from "./SingleRoundCheck.js";
 import { carryForward, droppedProtected, editChangesProtected, editsToRevert, flaggedFigures, conflictingEdits, introducedFailures, openIssues, protectedFigures, stillProtected, unsupportedEdits, withoutReverted } from "./AuditGuards.js";
 import { applyAnswerEdits, EDIT_FORMAT_RULE, endsInsideMarkup, parseAnswerEditList, structureLoss, type AnswerEdit } from "./AnswerEdits.js";
 import { SELF_CORRECTION_FIX_PROMPT, SELF_CORRECTION_NOTE, selfCorrections } from "./SelfCorrection.js";
@@ -2987,7 +2988,8 @@ export class SessionController {
       await this.emit("interaction_progress", { message: pass ? "Rechecking the corrected answer's figures" : "Recomputing the answer's figures" }, false);
       const response = await optionalPass("figure_check", request);
       if (!response) return undefined;
-      const fresh = checkAnswer(response.message.content, text, prompt);
+      const extracted = checkAnswer(response.message.content, text, prompt);
+      const fresh = postDraft === "single" ? singleRoundCheck(extracted, text, prompt + "\n" + (focus?.previousText ?? text)) : extracted;
       const check = { ...(focused ? carryForward(fresh, focus!.previous, focus!.previousText, text, focus!.edits) : fresh), ...(lookup.length ? { quantities: parseDraftQuantities(response.message.content, text) } : {}) };
       await this.emit("figure_check", { pass, figures: check.figures.length, mismatches: check.figures.filter(result => !result.matches).length,
         normalised: check.figures.filter(result => result.normalised).length, ...(focused ? { focused: true, extracted: fresh.figures.length } : {}),
@@ -3061,13 +3063,15 @@ export class SessionController {
       // Two methods, compared by quantity name: the draft's figure and the blind solve's.
       let disputes: Disagreement[] = [], unstated: SolvedQuantity[] = [], unused: SolvedInput[] = [];
       if (solve && draftCheck) {
-        const comparison = compareWithDraft(solve, draftCheck.quantities ?? []);
-        disputes = comparison.disagreements; unstated = comparison.unstated; unused = unusedInputs(solve, draftCheck);
+        const found = draftCheck.quantities ?? [];
+        const comparedSolve = postDraft === "single" ? singleRoundLookup(solve, found) : solve;
+        const comparison = compareWithDraft(comparedSolve, found);
+        disputes = comparison.disagreements; unstated = comparison.unstated; unused = unusedInputs(comparedSolve, draftCheck);
         // The figure check was asked to find the solve's quantities in the draft
         // and returned none: nothing was compared, and "never stated" is not known.
         const lookupMissing = lookup.length > 0 && !(draftCheck.quantities ?? []).length;
-        if (lookupMissing && postDraft === "single") unstated = [];
-        await this.emit("independent_check", { ...(lookupMissing ? { lookupMissing: true } : {}), inputs: solve.inputs.length, quantities: solve.quantities.length, evaluated: lookup.length,
+        const uncheckedQuantities = postDraft === "single" ? solve.quantities.length - comparison.compared : 0;
+        await this.emit("independent_check", { ...(lookupMissing ? { lookupMissing: true } : {}), ...(uncheckedQuantities ? { uncheckedQuantities } : {}), inputs: solve.inputs.length, quantities: solve.quantities.length, evaluated: lookup.length,
           unevaluated: solve.quantities.length - lookup.length, compared: comparison.compared, disagreements: disputes.map(item => ({ name: item.name, draft: item.draftValue, independent: item.independentValue })),
           unstated: unstated.length, unusedInputs: unused.map(input => input.name), draftSha256: hash(decision.reply) }, false);
       }
@@ -3077,8 +3081,11 @@ export class SessionController {
       // pass, with those a later re-check confirmed (a corrected value included).
       // A figure the blind solve disputes is not protected: its arithmetic agrees
       // with its own formula, but the formula is what is in question.
+      const single = postDraft === "single";
       const disputed = disputes.map(item => item.draftValue);
-      const guarded = protectedFigures(draftCheck, decision.reply).filter(figure => !disputed.some(value => Math.abs(value - figure.stated) <= 0.01 * Math.abs(figure.stated)));
+      const guarded = protectedFigures(draftCheck, decision.reply).filter(figure => single
+        ? !disputes.some(item => item.draftClaim.includes(figure.claim) || figure.claim.includes(item.draftClaim))
+        : !disputed.some(value => Math.abs(value - figure.stated) <= 0.01 * Math.abs(figure.stated)));
       // Each dispute is a question between two derivations, shown with both formulas: the
       // draft's (as the figure check read it, where it did) and the independent one.
       const draftFormula = (claim: string): string | undefined => {
@@ -3093,7 +3100,6 @@ export class SessionController {
       const residue = selfCorrections(decision.reply);
       let text = decision.reply, check = draftCheck;
       // A second audit runs only on what the re-check still finds, while time remains.
-      const single = postDraft === "single";
       for (let round = 0; round < (single ? 1 : 2); round++) {
         const flagged = flaggedFigures(check), missed = (check?.targets ?? []).filter(target => !target.met && !target.error), conflicts = check?.conflicts ?? [];
         if (round > 0 && !flagged.length && !missed.length && !conflicts.length) break;
@@ -3105,6 +3111,7 @@ export class SessionController {
           round === 0 && disputes.length ? ` independentChecks lists quantities where two derivations disagree by more than ${DISAGREEMENT_RATIO}x: the draft's (draftClaim, and draftExpression where its formula was read back) and an independent solve built from the request alone, without seeing the draft (independentExpression over independentInputs, evaluated by a calculator). Each entry is a question, not an established error: the independent derivation may itself be wrong (it can leave out a stated input such as a reaction time or an overhead, count per the wrong thing, or describe another case or option), and caution marks one whose own units do not cancel. Neither side is assumed right: re-derive each quantity from the request's inputs, checking what is counted per what and which stated inputs it needs, and compare the two formulas term by term. Where the draft is wrong, correct the figure, every figure built on it and every conclusion drawn from it (a feasibility verdict, a recommendation, a schedule); where the independent solve is wrong, leave the draft unchanged.` : "",
           round === 0 && residue.length ? SELF_CORRECTION_NOTE : "",
           round === 0 && unused.length ? " unusedInputs lists numbers the request states that bear on a derived figure but that no figure the draft derives uses (for example a cycle time left out of a worst-case latency). For each, decide whether a figure must include it; if so, correct that figure and what follows from it." : "",
+          single && unused.length ? " Compare the quoted input and its scope (per item, site or group) with the exact draft claim that uses or omits it. Recompute the affected quantity and its dependents when the draft uses the wrong scope." : "",
           round === 0 && unstated.length ? " unstatedQuantities lists figures the independent solve derived from the request that the draft never states. Add one only where the request asks for it or a stated conclusion depends on it (such as the value an option reaches for a target), derived from the request's inputs." : "",
           plan.length || policy.length ? " requestValues quotes values of the request by role: statedPlan values describe the current or proposed plan, which the answer may show to be insufficient and change; they are not requirements. userPolicy values are the user's own decisions: do not pick a number for them." : "",
           flagged.length ? " figureChecks lists derived figures whose stated value differs from a deterministic calculator's evaluation of an expression another reader wrote for it. Each one is a question, not a correction: the expression itself may misstate the draft (a wrong formula, a missing factor, mixed units; possibleUnitSlip marks a difference of exactly a unit factor, which is either a slip in the expression or a unit error in the draft). Recompute the figure yourself from the draft's stated inputs and units. Only when your recomputation shows the draft wrong, correct it, every later use and every conclusion drawn from it; otherwise leave it unchanged." : "",

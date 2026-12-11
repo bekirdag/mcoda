@@ -174,9 +174,9 @@ test("an edit is tied to a contradiction only by text it wrote", () => {
 test("postDraft single protects a confirmed figure only in its own passage; the same number elsewhere can be corrected", async t => {
   // 250 is confirmed as items per branch; the staffing line uses 250 for something else.
   const staffing = "## Staffing\n\nEach branch needs 250 minutes of sorting a day, so one sorter covers it.";
-  const longDraft = `${draft}\n\n${staffing}`;
+  const longDraft = `${draft}\n\nEach item takes 1.5 minutes to sort.\n\n${staffing}`;
   const fix = edits(["Each branch needs 250 minutes of sorting a day", "Each branch needs 375 minutes of sorting a day"]);
-  const after = JSON.stringify({ figures: [{ claim: "Each branch needs 375 minutes of sorting a day", expression: "250 * 1.5", stated: 375, unit: "" }], targets: [{ ...target, expression: "900[s]", achievedClaim: "uploaded every 900 seconds" }], conflicts: [stale] });
+  const after = JSON.stringify({ figures: [{ claim: "Each branch needs 375 minutes of sorting a day", expression: "250 * 1.5[minutes]", stated: 375, unit: "minutes" }], targets: [{ ...target, expression: "900[s]", achievedClaim: "uploaded every 900 seconds" }], conflicts: [stale] });
   const run = async (experiments?: ExperimentSwitches) => {
     let checks = 0;
     const provider: Provider = { name: "fixture", supportsToolCalls: true, generate: async (request: ProviderRequest) => {
@@ -243,4 +243,69 @@ test("claim-scoped protection and unsupported edits are decided by passage", () 
   assert.deepEqual(unsupportedEdits(recheck([{ claim: "Shortfall is 12.5x today", expression: "30 / 2", stated: 12.5, unit: "" }]), before, [wrote, other]), []);
   // A reworded passage that keeps its number adds no figure.
   assert.deepEqual(unsupportedEdits(recheck([{ claim: "13 FTE (rounded up)", expression: "12.5 * 2", stated: 13, unit: "" }]), before, [other]), []);
+});
+
+test("single-round review withholds faulty draft receipts and uncertain named lookups", async t => {
+  const text = draft + "\nLatency is 80 ms. Cost is 99 credits. The queue takes 700 s. Capacity is 96 tiles.";
+  const solution = { inputs: [{ name: "delay", value: 80, unit: "ms", quote: "80 ms" }],
+    quantities: [
+      { name: "latency", meaning: "buffer latency", expression: "delay * 2", unit: "ms" },
+      { name: "another", meaning: "another duration", expression: "delay * 3", unit: "ms" },
+      { name: "broken", meaning: "count from a time", expression: "delay", unit: "tiles" },
+    ] };
+  const bad = { figures: [
+    { claim: "Latency is 80 ms", stated: 80, expression: "80", unit: "ms" },
+    { claim: "Cost is 99 credits", stated: 99, expression: "missing / 2", unit: "credits" },
+    { claim: "The queue takes 700 s", stated: 700, expression: "7[ms] * 100", unit: "s" },
+    { claim: "Capacity is 96 tiles", stated: 96, expression: "12[tiles] * 8", unit: "tiles" },
+  ], targets: [{ ...target, expression: "900", achievedClaim: "Latency is 80 ms" }], conflicts: [],
+    quantities: [{ name: "latency", stated: 80, unit: "", claim: "Latency is 80 ms" }] };
+  let audited = false;
+  const { controller, events } = await fixture(t, { name: "fixture", supportsToolCalls: true, generate: async request => {
+    const system = request.messages[0].content;
+    if (system.startsWith("Solve the quantitative core")) return reply(JSON.stringify(solution));
+    if (system.startsWith("Check the draft's arithmetic")) return reply(JSON.stringify(bad));
+    if (system.includes("Internal consistency audit")) {
+      audited = true;
+      const packet = JSON.parse(request.messages[1].content);
+      assert.deepEqual(packet.verifiedFigures.map((figure: { stated: number }) => figure.stated), [96]);
+      for (const key of ["targetChecks", "independentChecks", "unstatedQuantities", "figureChecks"]) assert.equal(packet[key], undefined);
+      return reply(edits());
+    }
+    return reply(text);
+  } }, configWith({ postDraft: "single" }));
+  assert.equal((await controller.interact(prompt + " Allow 80 ms. Use 12 tiles in each of 8 rows.")).content, text);
+  assert.ok(audited);
+  const comparison = events.find(event => event.type === "independent_check")!;
+  assert.deepEqual([comparison.data.compared, comparison.data.uncheckedQuantities], [0, 3]);
+});
+
+test("single-round review repairs an omitted per-pass delay and the batch total that uses it", async t => {
+  const requestText = "Design the timing for 4 passes per batch. Each pass waits 11 s before marking 5 labels at 3 s each. Report pass and batch time.";
+  const first = "Pass time is 15 s.", second = "Batch time is 60 s.";
+  const corrected = ["Pass time is 26 s.", "Batch time is 104 s."];
+  const text = [requestText, first, second, "Two batches contain 8 passes.", "Record 2 identifiers per row.", "## Operations", "Log the pass identifier at intake and acknowledge the last completed label before retrying. ".repeat(37)].join("\n").trim();
+  const inputs = [["passes", 4, "", "4 passes"], ["wait", 11, "s", "11 s"], ["count", 5, "", "5 labels"], ["mark", 3, "s", "3 s"]].map(([name, value, unit, quote]) => ({ name, value, unit, quote }));
+  let checks = 0;
+  const { controller, events } = await fixture(t, { name: "fixture", supportsToolCalls: true, generate: async request => {
+    const system = request.messages[0].content;
+    if (system.startsWith("Solve the quantitative core")) return reply(JSON.stringify({ inputs, quantities: [{ name: "cycle", meaning: "full pass duration", expression: "wait + count * mark", unit: "s" }] }));
+    if (system.startsWith("Check the draft's arithmetic")) {
+      const revised = ++checks > 1;
+      return reply(JSON.stringify({ figures: [
+        { claim: revised ? corrected[0] : first, expression: revised ? "11[s] + 5 * 3[s]" : "5 * 3[s]", stated: revised ? 26 : 15, unit: "s" },
+        { claim: revised ? corrected[1] : second, expression: revised ? "4 * (11[s] + 5 * 3[s])" : "4 * 15[s]", stated: revised ? 104 : 60, unit: "s" },
+        { claim: "Two batches contain 8 passes.", expression: "4 + 4", stated: 8 },
+      ], targets: [], conflicts: [], quantities: [{ name: "cycle", claim: first, stated: 15, unit: "s" }] }));
+    }
+    if (system.includes("Internal consistency audit")) {
+      const packet = JSON.parse(request.messages[1].content);
+      const missed = packet.unusedInputs?.some((item: { name: string }) => item.name === "wait");
+      return reply(missed ? edits([first, corrected[0]], [second, corrected[1]]) : edits());
+    }
+    return reply(text);
+  } }, configWith({ postDraft: "single" }));
+  assert.equal((await controller.interact(requestText)).content, text.replace(first, corrected[0]).replace(second, corrected[1]));
+  assert.equal(events.find(event => event.type === "independent_check")?.data.compared, 1);
+  assert.equal(checks, 2);
 });
