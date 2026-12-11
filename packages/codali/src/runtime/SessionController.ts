@@ -10,8 +10,8 @@ import { setTimeout as delay } from "node:timers/promises";
 import { answerTestBundle, finalCodeRerun, unmatchedExecutedCode, type ExecutedAnswerCode, type TestRun } from "./AnswerVerification.js";
 import { betterHeld, definesCode, draftBeforeFailedCheck, firstDifference, heldCodeAnswer, languageOfPath, moduleBlocks, programRerun, requestAsksForCode, testRunNote, testRunSources, type ExecutedProgram, type HeldCode, type TestRunCounts } from "./CodeDeliverable.js";
 import { checkpointAnswer, checkpointSources, evidenceOutsideTranscript, evidenceReport, openResearchPoints, postDraftFindings, researchPacket, sameSearch, selectResearchEvidence, type ResearchPacket } from "./ResearchEvidence.js";
-import { checkCitations, linkKey, linksIn, markUnretrievedLinks, refusedOpen, type ReadPage } from "./CitationCheck.js";
-import { ledgerGuidance, packetPages, openItems, readPageKeys, requestedItems, researchLedger, unreadCitations, type ResearchAttempt } from "./ResearchEvidence.js";
+import { checkCitations, CitationProvenance, linkKey, linksIn, markUnretrievedLinks } from "./CitationCheck.js";
+import { ledgerGuidance, openItems, readPageKeys, requestedItems, researchLedger, unreadCitations, type ResearchAttempt } from "./ResearchEvidence.js";
 import { retainRootCoverage } from "./PlanCoverage.js";
 import { SessionStore } from "../session/SessionStore.js";
 import { atomicWriteJson, withStateLock } from "../session/AtomicState.js";
@@ -156,6 +156,7 @@ interface InvocationReceipt {
   taskId?: string;
   attemptId?: string;
 }
+interface ResearchProgress { evidence: ResearchPacket[]; citations: CitationProvenance; draft?: string; checkpoint?: string }
 interface SessionUsage { modelCalls: number; toolCalls: number; tokens: number; inputTokens: number; outputTokens: number; estimated: boolean; embeddingCalls?: number; embeddingTokens?: number; }
 class ModelBudgetError extends Error {}
 
@@ -464,11 +465,12 @@ export class SessionController {
   }
   /** An answer turn that did not finish (a crash, a host restart, an outage it
    * could not outlast), found on resume: its request and what it had gathered. */
-  private unfinished: { prompt: string; evidence: ResearchPacket[]; draft?: string; checkpoint?: string } | undefined;
+  private unfinished: (ResearchProgress & { prompt: string }) | undefined;
   /** What the running answer turn has gathered so far, if it is a research turn. */
-  private turnProgress: (() => { evidence: ResearchPacket[]; draft?: string; checkpoint?: string }) | undefined;
+  private turnCitations?: CitationProvenance;
+  private turnProgress: (() => ResearchProgress) | undefined;
   /** Gathered research handed to the next answer turn when it continues an unfinished one. */
-  private continuation: { evidence: ResearchPacket[]; draft?: string; checkpoint?: string } | undefined;
+  private continuation: ResearchProgress | undefined;
   /** What an answer turn can still deliver if its time limit aborts it mid-step. */
   private turnFallback: ((reason: string) => Promise<InteractionDecision | undefined>) | undefined;
   private finalAttempts = 0;
@@ -935,6 +937,7 @@ export class SessionController {
     const transcript = await this.store.readTranscript(id);
     this.sequence = 0;
     this.gate.clearGrants();
+    let continuing = false;
     for (const item of transcript) {
       const event = item.data.event as SessionEvent | undefined;
       if (!event) continue;
@@ -947,7 +950,17 @@ export class SessionController {
       if (Array.isArray(event.data.archived)) for (const entry of event.data.archived as ArchivedContext[]) {
         if (entry && /^[a-f0-9]{64}$/.test(entry.sha256) && typeof entry.message?.content === "string") this.contextArchive.set(entry.sha256, entry.message);
       }
-      if (event.type === "interaction_request" && typeof event.data.prompt === "string") { this.conversation.push({ role: "user", content: event.data.prompt }); this.unfinished = { prompt: event.data.prompt, evidence: [] }; }
+      if (event.type === "interaction_continued") continuing = true;
+      if (event.type === "interaction_request" && typeof event.data.prompt === "string") {
+        this.conversation.push({ role: "user", content: event.data.prompt });
+        if (!continuing || this.unfinished?.prompt !== event.data.prompt) this.unfinished = { prompt: event.data.prompt, evidence: [], citations: new CitationProvenance() };
+        continuing = false;
+      }
+      if (event.type === "tool_receipt" && this.unfinished) {
+        const receipt = event.data.receipt as unknown as InvocationReceipt;
+        const archived = receipt.sourceSha256 && this.contextArchive.get(receipt.sourceSha256)?.content;
+        this.unfinished.citations.observe({ ...receipt, output: archived || receipt.output });
+      }
       if (event.type === "interaction_failed" && event.data.resumable === false) this.unfinished = undefined;
       if (event.type === "research_evidence" && this.unfinished && event.data.packet && typeof event.data.packet === "object") this.unfinished.evidence.push(event.data.packet as ResearchPacket);
       if (event.type === "research_checkpoint_saved" && this.unfinished && typeof event.data.checkpoint === "string") this.unfinished.checkpoint = event.data.checkpoint;
@@ -1776,6 +1789,7 @@ export class SessionController {
     const receipt: InvocationReceipt = { ...pending, admitted: invoked, status: uncertain ? "pending" : result.ok && !workspaceConflict ? "success" : "failed", output: receiptOutput, ...(sourceSha256 ? { sourceSha256 } : {}), inputHashes: tool.name === "run_shell" && isVerificationCommand(args) ? pending.inputHashes : await this.hashes() };
     this.receipts.set(receipt.id, receipt);
     await this.emit("tool_receipt", { receipt });
+    this.turnCitations?.observe({ ...receipt, output: rawOutput });
     if (uncertain) this.active?.abort(new Error(`Uncertain remote operation ${receipt.id}; reconcile the observed outcome before continuing`));
     else await this.clearFence(receipt.id);
     if (!uncertain && tool.name === "run_shell" && isVerificationCommand(args)) await this.applyVerificationGuide();
@@ -2307,7 +2321,7 @@ export class SessionController {
     // The interrupted request was restored into the conversation; it is asked again, once.
     const last = this.conversation.at(-1);
     if (last?.role === "user" && last.content === unfinished.prompt) this.conversation.pop();
-    this.continuation = { evidence: unfinished.evidence, draft: unfinished.draft, checkpoint: unfinished.checkpoint };
+    this.continuation = unfinished;
     this.unfinished = undefined;
     await this.emit("interaction_continued", { prompt: unfinished.prompt, evidence: unfinished.evidence.length, draft: !!unfinished.draft });
     return this.interact(unfinished.prompt);
@@ -2530,11 +2544,12 @@ export class SessionController {
       // A turn that failed for any reason other than the person stopping it can
       // be continued with /continue from what it gathered.
       const stoppedByUser = signal.aborted && !(signal.reason as { turnTimeLimit?: boolean } | undefined)?.turnTimeLimit;
-      if (!stoppedByUser) this.unfinished = { prompt, evidence: this.turnProgress?.().evidence ?? [], draft: this.turnProgress?.().draft, checkpoint: this.turnProgress?.().checkpoint };
+      if (!stoppedByUser) this.unfinished = { prompt, ...(this.turnProgress?.() ?? { evidence: [], citations: new CitationProvenance() }) };
       await this.emit("interaction_failed", { interactionId: this.interactionId, prompt, message, phase, elapsedMs: Date.now() - started, cancelled: signal.aborted, resumable: !stoppedByUser, turnUsage: this.turnUsage() }).catch(() => undefined);
       await this.emit("turn_failed", { message, cancelled: signal.aborted }).catch(() => undefined);
       throw error;
     } finally {
+      this.turnCitations = undefined;
       this.closingModelTurn = this.active;
       await Promise.allSettled([...this.modelSettlements]);
       this.inspectionDocdexStart = undefined;
@@ -2897,14 +2912,9 @@ export class SessionController {
     const readKeys = new Set<string>();
     const ledgerFor = (answer?: string) => researchLedger(requested, { answer, packets: researchEvidence, attempts: researchAttempts, readKeys, request: prompt });
     const calculationEvidence: Array<{ tool: string; args: unknown; result: string }> = [];
-    // Every link the investigation requested or received, in any tool result.
-    const retrievedLinks = new Set<string>();
-    // For the citation check: the pages whose text arrived, and the addresses that were requested and refused.
-    const readPages: ReadPage[] = [], refusedLinks = new Set<string>();
-    const notePages = (packets: ResearchPacket[]) => {
-      for (const page of packets.flatMap(packetPages)) if (page.passage.trim()) readPages.push({ url: page.source, text: page.passage });
-      if (readPages.length > 1500) readPages.splice(0, readPages.length - 1500);
-    };
+    const citations = this.continuation?.citations ?? new CitationProvenance();
+    this.turnCitations = citations;
+    const retrievedLinks = citations.mentioned;
     // Long reasoned answers have no source passages or receipts to audit against,
     // so the failures left are contradictions inside the answer itself.
     const longProse = (decision: InteractionDecision): boolean => decision.output?.format !== "json" && decision.reply.replace(/```[\s\S]*?```/g, "").length >= 3000;
@@ -3223,7 +3233,7 @@ export class SessionController {
       return text === decision.reply ? decision : { ...decision, reply: text };
     };
     const citationCheck = async (decision: InteractionDecision): Promise<InteractionDecision> => {
-      const result = checkCitations(decision.reply, { retrieved: retrievedLinks, pages: readPages, failed: refusedLinks });
+      const result = checkCitations(decision.reply, citations);
       await this.emit("citation_check", { links: linksIn(decision.reply).length, unretrieved: result.unretrieved.length, repaired: result.repaired.length }, false);
       const reply = result.answer;
       // The item ledger is recorded for diagnosis only. A list of "points this
@@ -3337,7 +3347,10 @@ export class SessionController {
         }
       }
       if (decision.mode !== "answer") return decision;
-      if (!researchEvidence.length) return consistencyAudit(decision);
+      if (!researchEvidence.length) {
+        const audited = await consistencyAudit(decision);
+        return citations.failed.size ? citationCheck(audited) : audited;
+      }
       if (experiments?.researchAudit === false) {
         await this.emit("research_answer_audit_skipped", { reason: "experiment_off", sourcePackets: researchEvidence.length }, false);
         return citationCheck(decision);
@@ -3427,13 +3440,12 @@ export class SessionController {
     };
     const deliverCheckpoint = async (reply: string, reason: string): Promise<InteractionDecision> => {
       await this.emit("research_checkpoint_delivered", { reason, chars: reply.length }, false);
-      return { mode: "answer", reply, prepared: "", tools: "none", output: unconstrainedOutput() };
+      return citationCheck({ mode: "answer", reply, prepared: "", tools: "none", output: unconstrainedOutput() });
     };
     // Continuing an interrupted turn: start from what it had already gathered.
     const continued = this.continuation; this.continuation = undefined;
     if (continued) {
       researchEvidence.push(...continued.evidence);
-      notePages(continued.evidence);
       for (const key of continued.evidence.flatMap(readPageKeys)) readKeys.add(key);
       if (continued.draft) heldDraft = { mode: "answer", reply: continued.draft, prepared: "", tools: "none", output: unconstrainedOutput() };
       const sources = [...new Set(continued.evidence.map(packet => packet.source).filter(source => /^https?:/.test(source)))];
@@ -3442,7 +3454,7 @@ export class SessionController {
     }
     // If the turn's own time limit cuts in anywhere (a tool, a check, a request
     // the guards did not bound), what has been gathered is still delivered.
-    this.turnProgress = () => ({ evidence: [...researchEvidence], draft: heldDraft?.reply, checkpoint });
+    this.turnProgress = () => ({ evidence: [...researchEvidence], citations, draft: heldDraft?.reply, checkpoint });
     // The evidence in hand when the held draft was written. What is read after
     // it is delivered with the draft (model-free) if the final answer that
     // would have used it is not written: in cycle 8 two turns delivered a
@@ -3457,7 +3469,7 @@ export class SessionController {
       return findings ? { ...draft, reply: `${draft.reply.trimEnd()}\n\n${findings}` } : draft;
     };
     this.turnFallback = async (reason: string) => {
-      if (heldDraft) return heldDelivery({ reason });
+      if (heldDraft) return citationCheck(await heldDelivery({ reason }));
       if (checkpoint) return deliverCheckpoint(checkpoint, reason);
       const report = emergencyReport("the time limit for this answer was reached before it was written");
       if (!report) return deliverHeldCode(reason, false, "the time limit for this answer was reached before it was written");
@@ -4060,7 +4072,6 @@ export class SessionController {
           else if (typeof args.url === "string" && args.url.trim()) researchAttempts.push({ url: args.url.trim().slice(0, 500) });
           if (researchAttempts.length > 400) researchAttempts.splice(0, researchAttempts.length - 400);
         }
-        if (researchTool && typeof argsObject(request.args).url === "string" && (!result.ok || refusedOpen(result.output))) refusedLinks.add(linkKey(String(argsObject(request.args).url)));
         if (result.ok && researchTool) {
           if (experiments?.researchMidRunDraft === false && !checkpoint) {
             const pages = checkpointSources(String(request.name), source);
@@ -4072,12 +4083,9 @@ export class SessionController {
           if (packet) {
             researchEvidence.push(packet);
             for (const key of readPageKeys(packet)) readKeys.add(key);
-            notePages([packet]);
             // Durable, so a turn cut off by a crash or a host restart can be continued from it.
             await this.emit("research_evidence", { interactionId: this.interactionId, packet });
           }
-          // An address that was requested and refused (an error status) was not retrieved by that call.
-          if (!refusedOpen(result.output)) for (const link of linksIn(`${JSON.stringify(request.args ?? {})}\n${result.output}`)) retrievedLinks.add(linkKey(link));
           if (researchEvidence.length > 128) researchEvidence.splice(0, researchEvidence.length, ...selectResearchEvidence(researchEvidence, prompt, "", 100000));
         }
         // A small JSON response (notably a paged browser snapshot) already has

@@ -25,7 +25,7 @@ export function researchPacket(tool: string, input: unknown, output: string): Re
   return output.trim() ? { source: tool, passage: output.slice(0, 4000), tool, query } : undefined;
 }
 
-/** A page's identity across link spellings (scheme, www., trailing slash, fragment). */
+/** Use the citation checker's document identity for passages and coverage. */
 const sourceKey = linkKey;
 const squash = (text: string): string => text.toLowerCase().replace(/[‘’]/gu, "'").replace(/[“”]/gu, '"').replace(/[‐-―−]/gu, "-").replace(/\s+/gu, " ");
 

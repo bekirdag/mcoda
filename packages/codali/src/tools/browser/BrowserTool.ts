@@ -43,7 +43,7 @@ export async function resolveBrowserBinary(): Promise<string> {
   throw new ToolExecutionError("tool_execution_failed", "Chrome/Chromium was not found. Install it or set CODALI_BROWSER_PATH to its absolute executable path.");
 }
 
-interface BrowserSnapshot { id: string; url: string; title: string; capturedAt: string; content: string; scope: "main" | "page"; format?: "rendered_text" | "accessibility" | "http_text" | "pdf_text"; notice?: string; truncated: boolean; httpStatus: number | null; contentType: string | null; }
+interface BrowserSnapshot { id: string; url: string; canonicalUrl?: string; title: string; capturedAt: string; content: string; scope: "main" | "page"; format?: "rendered_text" | "accessibility" | "http_text" | "pdf_text"; notice?: string; truncated: boolean; httpStatus: number | null; contentType: string | null; }
 
 export function findSnapshotText(content: string, query: string, offset = 0): { index: number; mode: "exact" | "ordered_terms" | "ranked_terms"; matchedTerms?: string[] } | undefined {
   const text = content.toLowerCase(), needle = query.trim().toLowerCase();
@@ -201,6 +201,7 @@ export function createBrowserTools(options: { executablePath?: string; timeoutMs
     const linkList = options.linkIndex ? snapshotLinkList(snapshot.content) : undefined;
     const result = { snapshotId: snapshot.id, url: snapshot.url.slice(0, 1000), title: snapshot.title.slice(0, 200), capturedAt: snapshot.capturedAt,
       httpStatus: snapshot.httpStatus, contentType: snapshot.contentType,
+      ...(snapshot.canonicalUrl ? { canonicalUrl: snapshot.canonicalUrl } : {}),
       evidenceStatus: snapshot.httpStatus === null ? "unknown_http_status" : snapshot.httpStatus >= 400 ? "http_error" : !snapshot.content.trim() ? "empty" : "retrieved",
       evidenceNotice: "Retrieval is not claim verification. Error, login/challenge, navigation-only and search/abstract pages do not establish the requested primary-source claims. Cite only claims supported by the actual captured content; otherwise report missing evidence.",
       readHint: "Use browser_read with snapshotId and query to find relevant text before paging. Recent snapshots remain readable without reopening their URLs; reopening an already captured URL returns the saved snapshot.",

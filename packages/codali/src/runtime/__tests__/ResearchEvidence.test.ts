@@ -247,8 +247,8 @@ test("each requested item is answered, unsupported, admitted or absent, judged a
   assert.deepEqual(ledger.map(entry => entry.state), ["answered", "answered", "unsupported", "answered", "absent"]);
   assert.deepEqual(ledger[4].attempts, ['"mountain railway fare review"']);
   // The extension link was only listed by a search, never opened.
-  const seen = new Set(["planning.example/summit-extension", "ministry.example/decisions/2026-14"]);
-  assert.deepEqual(unreadCitations(draft, seen, new Set(["ministry.example/decisions/2026-14"])), ["https://planning.example/summit-extension"]);
+  const seen = new Set(["https://planning.example/summit-extension", "https://ministry.example/decisions/2026-14"]);
+  assert.deepEqual(unreadCitations(draft, seen, new Set(["https://ministry.example/decisions/2026-14"])), ["https://planning.example/summit-extension"]);
   const guidance = ledgerGuidance(ledger, ["https://planning.example/summit-extension"])!;
   assert.match(guidance, /^5 items requested, 3 settled\./);
   assert.ok(guidance.indexOf("The next fare review date") < guidance.indexOf("summit extension"));

@@ -29,6 +29,28 @@ test("browser snapshot reads reject missing identities and cancelled calls", asy
   await assert.rejects(open.handler({ url: "https://example.org" }, { ...context, signal: AbortSignal.abort(new Error("stop browser")) }), /stop browser/);
 });
 
+test("a browser receipt reports the final URL and only an unambiguous head canonical declaration", { skip: !process.env.CODALI_TEST_BROWSER_BINARY, timeout: 60000 }, async t => {
+  const server = createServer((request, response) => {
+    if (request.url === "/old") { response.writeHead(302, { location: "/edition" }); response.end(); return; }
+    response.writeHead(200, { "content-type": "text/html" });
+    const second = request.url === "/ambiguous" ? '<link rel="canonical" href="/alternate">' : "";
+    response.end('<html><head><link rel="canonical" href="/record">' + second + '</head><body><main>' +
+      "The harbour survey describes the winter condition of the northern pier. ".repeat(5) +
+      '<a href="/unrelated">Another record</a></main></body></html>');
+  });
+  await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => new Promise<void>(resolve => { server.closeAllConnections(); server.close(() => resolve()); }));
+  const base = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+  const [open, read] = createBrowserTools({ executablePath: process.env.CODALI_TEST_BROWSER_BINARY });
+  const first = JSON.parse((await open.handler({ url: base + "/old" }, { workspaceRoot: "." })).output);
+  assert.equal(first.url, base + "/edition");
+  assert.equal(first.canonicalUrl, base + "/record");
+  const stored = JSON.parse((await read.handler({ snapshotId: first.snapshotId, offset: 0 }, { workspaceRoot: "." })).output);
+  assert.equal(stored.canonicalUrl, base + "/record");
+  const second = JSON.parse((await open.handler({ url: base + "/ambiguous" }, { workspaceRoot: "." })).output);
+  assert.equal(second.canonicalUrl, undefined);
+});
+
 test("HTTP error pages cannot masquerade as retrieved source evidence", { skip: !process.env.CODALI_TEST_BROWSER_BINARY, timeout: 45000 }, async t => {
   const server = createServer((_request, response) => {
     response.writeHead(404, { "content-type": "text/html" });

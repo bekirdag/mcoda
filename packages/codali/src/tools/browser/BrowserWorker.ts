@@ -196,7 +196,16 @@ process.once("message", async (input: { endpoint: string; url: string; scope: "m
         if (links.length) content += `\n\nSource links (first 128, bounded; not additional retrieved evidence):\n${links.join("\n").slice(0, 16000)}`;
       } else content = await root.ariaSnapshot({ timeout: 5000 });
     } else content = await tab.ariaSnapshot({ mode: "default", depth: 20, timeout: 5000 });
-    reply = { ok: true, value: { url: tab.url(), httpStatus, contentType, title: (await tab.title()).slice(0, 1000), scope: useMain ? "main" : "page",
+    const canonical = await tab.locator('head link[rel~="canonical" i][href]').evaluateAll(elements => {
+      const urls = new Set(elements.map(element => (element as HTMLLinkElement).href));
+      if (urls.size !== 1) return;
+      const href = [...urls][0];
+      try {
+        const url = new URL(href);
+        if (href.length <= 1000 && ["https:", "http:"].includes(url.protocol) && !url.username && !url.password) return href;
+      } catch { /* Ignore malformed declarations. */ }
+    });
+    reply = { ok: true, value: { url: tab.url(), ...(canonical ? { canonicalUrl: canonical } : {}), httpStatus, contentType, title: (await tab.title()).slice(0, 1000), scope: useMain ? "main" : "page",
       format, content: content.slice(0, 1000000), truncated: content.length > 1000000, ...(notices.length ? { notice: notices.join(" ") } : {}) } };
   } catch (error) { reply = { ok: false, message: error instanceof Error ? error.message : String(error) }; }
   finally {

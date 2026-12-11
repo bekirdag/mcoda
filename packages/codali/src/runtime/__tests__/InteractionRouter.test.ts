@@ -2166,7 +2166,7 @@ test("rewrite defects and unretrieved links are detected deterministically", () 
   assert.equal(rewriteDefect(`{"a":1}`, { message: { content: `{"request":1}` } }), undefined, "a JSON answer may legitimately start with any key");
   assert.equal(rewriteDefect(draft, { message: { content: `${draft} and then it stops mid` }, usage: { outputTokens: 8192 } }), "cut_off");
   assert.equal(rewriteDefect(draft, { message: { content: "Short." } }, { minRatio: 0.6 }), "shrank");
-  const retrieved = new Set([linkKey("https://www.example.org/spec/"), linkKey("https://vendor.test/notes?v=2")]);
+  const retrieved = new Set([linkKey("https://example.org/spec"), linkKey("https://vendor.test/notes?v=2")]);
   const answer = "See [the spec](https://example.org/spec) and https://vendor.test/notes?v=2. Also [a memo](https://invented.test/memo) and https://invented.test/memo, plus https://other.test/a.";
   const marked = markUnretrievedLinks(answer, retrieved);
   assert.deepEqual(marked.unretrieved, ["https://invented.test/memo", "https://other.test/a"]);
@@ -2716,8 +2716,10 @@ test("a research turn cut off by a crash is continued from its saved evidence an
   config.interaction = { strategy: "adaptive", maxModelCalls: 14, maxTotalTokens: 200000, timeoutMs: 1_800_000 };
   t.mock.method(DocdexClient.prototype, "initialize", async () => ({ repoId: "fixture" }));
   t.mock.method(DocdexClient.prototype, "waitForIndex", async () => ({ num_docs: 1 }));
-  let searches = 0;
-  t.mock.method(DocdexClient.prototype, "webResearch", async () => ({ pages: [{ url: `https://gazette.example/notice/${++searches}`, content: `Notice ${searches}: the order was amended in June 2026 and the regulator published guidance on its scope afterwards.` }] }));
+  let searches = 0, refused = false;
+  const uniquePassage = "The harbour office published its amended schedule for summer crossings";
+  const refusedAddress = "https://gazette.example/notice-1";
+  t.mock.method(DocdexClient.prototype, "webResearch", async () => ({ pages: [{ url: `https://gazette.example/notice/${++searches}`, content: `Notice ${searches}: the order was amended in June 2026 and the regulator published guidance on its scope afterwards. ${searches === 1 ? uniquePassage : ""}` }] }));
   const draft = "The order was amended in June 2026 (https://gazette.example/notice/1); the regulator published guidance afterwards (https://gazette.example/notice/2). The exact day of the amendment could not be verified yet.";
   // First process: two searches, a saved draft, then the process dies mid-call.
   let calls = 0;
@@ -2725,9 +2727,16 @@ test("a research turn cut off by a crash is continued from its saved evidence an
     calls++;
     if (/Pause the research for one step/.test(request.messages.at(-1)!.content)) return reply(draft);
     if (calls <= 2) return { ...reply(""), toolCalls: [{ id: `web${calls}`, name: "codali", args: { name: "docdex_web_research", args: { query: `order amendment ${calls}` } } }] };
+    if (!refused) {
+      refused = true;
+      return { ...reply(""), toolCalls: [{ id: "refused", name: "codali", args: { name: "browser_open", args: { url: refusedAddress } } }] };
+    }
     throw new Error("process killed");
   } }, config, undefined, true, { allowWeb: true, researchDraftShare: 0 });
+  const browser = controller.registry.list().find(tool => tool.name === "browser_open")!;
+  const refusedOpen = t.mock.method(browser, "handler", async () => { throw new Error("Page request refused"); });
   await assert.rejects(controller.interact("Research the order and give the date of its amendment."), /process killed/);
+  assert.equal(refusedOpen.mock.callCount(), 1);
   const sessionId = controller.sessionId!;
   // Second process: resume finds the unfinished answer with its evidence and draft.
   let resumedCalls = 0; let sawEarlier = false;
@@ -2736,12 +2745,14 @@ test("a research turn cut off by a crash is continued from its saved evidence an
       resumedCalls++;
       sawEarlier ||= request.messages.some(message => /was interrupted earlier[\s\S]*gazette\.example\/notice\/2[\s\S]*Draft written before the interruption/.test(message.content));
       if (resumedCalls === 1) return { ...reply(""), toolCalls: [{ id: "web3", name: "codali", args: { name: "docdex_web_research", args: { query: "order amendment exact day" } } }] };
-      return reply("The order was amended on 2 June 2026 (https://gazette.example/notice/3).");
+      return reply("The order was amended on 2 June 2026 (https://gazette.example/notice/3). The earlier notice remains available (https://gazette.example/notice/1).\n" + uniquePassage + " (" + refusedAddress + ").");
     } } });
   await resumed.resume(sessionId);
   assert.deepEqual(resumed.unfinishedInteraction, { prompt: "Research the order and give the date of its amendment.", evidence: 2, draft: true });
   const answer = await resumed.continueInteraction();
   assert.match(answer.content, /2 June 2026/);
+  assert.match(answer.content, /https:\/\/gazette\.example\/notice\/1\)\./);
+  assert.ok(answer.content.includes(refusedAddress + " (link not opened in this session)"), "a refusal before the interruption still vetoes a plausible repair");
   assert.ok(sawEarlier, "the continued turn is told what was already gathered");
   assert.equal(searches, 3, "only the missing point was searched again");
   assert.equal(resumed.unfinishedInteraction, undefined);
