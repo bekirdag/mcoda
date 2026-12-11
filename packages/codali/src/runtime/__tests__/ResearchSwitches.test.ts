@@ -58,26 +58,57 @@ test("researchMidRunDraft off: no draft is requested part-way, and the research 
   }
 });
 
-test("researchMidRunDraft off: when the final answer cannot be written, the pages read are delivered as evidence, marked as not an answer", async t => {
-  const state = docdex(t, ferryPage);
-  let calls = 0;
+for (const budget of [3, 14]) test(`thin delivers a cited finding on final generation failure with a ${budget}-call budget`, async t => {
+  const prompt = "Research the river crossing.\n1. When did the new ferry timetable start?\n2. What is the fare for a bicycle?";
+  const url = "https://ferries.example/notice";
+  const sentence = "The new ferry timetable started on 8 March 2027.";
+  const state = docdex(t, () => ({ url, content: sentence, evidenceType: "fetched_excerpt" }));
   const { controller, events } = await fixture(t, { name: "fixture", supportsToolCalls: true, generate: async request => {
-    calls++;
-    assert.doesNotMatch(request.messages.at(-1)!.content, /Pause the research/);
-    if (state.searches < 3) return search(`web${calls}`, `Orrin ferry timetable ${calls}`);
+    if (request.messages[0].content.startsWith("Select emergency research findings")) {
+      const input = JSON.parse(request.messages[1].content);
+      assert.equal(input.pages[0].passage, sentence);
+      return reply(JSON.stringify({ findings: [{ page: 0, item: input.items[0].id, quote: sentence }] }));
+    }
+    if (!state.searches) return search("first", "river crossing new timetable");
+    assert.ok(request.messages.some(message => /Inspection is ending|Finish this read-only investigation/.test(message.content)), "fault on final generation");
     throw new ModelServiceError("service_unavailable", 504);
-  } }, configWith({ researchMidRunDraft: false }), { researchDraftShare: 0 });
-  const answer = (await controller.interact(ferryPrompt)).content;
-  // Emergency delivery still happens, but with no draft to fall back on it is the evidence list.
-  assert.match(answer, /^I could not finish writing the answer: the model service was unavailable/);
-  assert.match(answer, /What follows is the evidence gathered, not an answer/);
-  for (const count of [1, 2, 3]) assert.ok(answer.includes(`https://ferries.example/notice/${count}`));
-  assert.match(answer, /timetable changed in March 2027/);
-  assert.equal(events.find(event => event.type === "research_evidence_delivered")!.data.reason, "service_unavailable_504");
-  assert.ok(!events.some(event => event.type === "research_draft_delivered" || event.type === "interaction_failed"));
+  } }, configWith({ researchMidRunDraft: false, researchStepDigest: false, researchAudit: false }, { maxInspectionSteps: 2, maxModelCalls: budget }));
+  const answer = (await controller.interact(prompt)).content;
+  assert.ok(answer.includes(`“${sentence}” (${url})`));
+  assert.match(answer, /Unresolved when research stopped:[\s\S]*fare for a bicycle/);
+  assert.equal(events.filter(e => e.type === "research_checkpoint_saved").length, 1);
+  assert.equal(events.find(e => e.type === "research_checkpoint_delivered")?.data.reason, budget === 3 ? "model_budget_exhausted" : "service_unavailable_504");
+  assert.ok(!events.some(e => ["research_draft_saved", "research_evidence_delivered", "interaction_failed"].includes(e.type)));
 });
 
-test("researchStepDigest off: no source list and no requested-item reminder is added to a research step", async t => {
+test("thin declines invented quotes and snippets with their qualifying words removed", async t => {
+  const state = docdex(t, () => ({ url: "https://ferries.example/notice", content: "The ferry will start in March only if the council approves the funding.", evidenceType: "fetched_excerpt" }));
+  const { controller, events } = await fixture(t, { name: "fixture", supportsToolCalls: true, generate: async request => {
+    if (request.messages[0].content.startsWith("Select emergency research findings")) return reply(JSON.stringify({ findings: [
+      { page: 0, item: 0, quote: "The ferry will start in March." }, { page: 0, item: 0, quote: "the council approves the funding." }
+    ] }));
+    if (!state.searches) return search("first", "ferry funding and start date");
+    throw new ModelServiceError("service_unavailable", 504);
+  } }, configWith({ researchMidRunDraft: false }));
+  const answer = (await controller.interact(ferryPrompt)).content;
+  assert.match(answer, /evidence gathered, not an answer/);
+  assert.ok(!events.some(e => e.type === "research_checkpoint_saved"));
+});
+
+test("thin keeps a generated search summary out of emergency findings and quotations", async t => {
+  const state = docdex(t, () => ({ url: "https://ferries.example/rumour", content: "The ferry will carry bicycles for seven credits from the start of spring.", evidenceType: "generated_summary" }));
+  const { controller, events } = await fixture(t, { name: "fixture", supportsToolCalls: true, generate: async request => {
+    assert.doesNotMatch(request.messages[0].content, /Select emergency research findings/);
+    if (!state.searches) return search("first", "ferry fares");
+    throw new ModelServiceError("service_unavailable", 504);
+  } }, configWith({ researchMidRunDraft: false }));
+  const answer = (await controller.interact("Research the fare for a bicycle on the ferry.")).content;
+  assert.match(answer, /requested findings remain unresolved/);
+  assert.doesNotMatch(answer, /seven credits|rumour/);
+  assert.ok(!events.some(e => e.type === "research_checkpoint_saved"));
+});
+
+test("researchStepDigest off retains requested-item steering and removes the source digest", async t => {
   const prompt = `Research the loan of the Halden tapestry and answer each point:
 1. The date the loan agreement was signed.
 2. The museum the tapestry is lent to.
@@ -97,8 +128,9 @@ test("researchStepDigest off: no source list and no requested-item reminder is a
       return reply("- Signed: 1 May 2027 (https://museum.example/loans/1).\n- Lent to: the Brook Street Museum (https://museum.example/loans/1).\n- Loan ends: not found in the loan records read (https://museum.example/loans/5).");
     } }, configWith(off ? { researchStepDigest: false } : undefined));
     assert.match((await controller.interact(prompt)).content, /Brook Street Museum/);
-    if (off) assert.deepEqual([digests, reminders], [0, 0]);
-    else { assert.ok(digests >= 1, "the digest is there by default"); assert.ok(reminders >= 1, "the reminder is there by default"); }
+    assert.ok(reminders >= 1, "both arms retain the requested-item reminder");
+    if (off) assert.equal(digests, 0);
+    else assert.ok(digests >= 1, "the digest is there by default");
     // Every page is still in the conversation, so nothing had to be carried.
     assert.equal(kept, 0);
     t.mock.restoreAll();

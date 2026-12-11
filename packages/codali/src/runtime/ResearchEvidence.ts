@@ -131,6 +131,58 @@ export function packetPages(packet: ResearchPacket): Array<{ source: string; pas
 /** Keys of the pages a packet shows the text of (see packetPages). */
 export const readPageKeys = (packet: ResearchPacket): string[] => packetPages(packet).filter(page => page.passage.trim()).map(page => sourceKey(page.source));
 
+type CheckpointPage = { source: string; passage: string };
+
+/** Emergency findings can quote the text of a successful read or fetch. A
+ * discovery, generated summary or link appendix cannot supply a finding. */
+export function checkpointSources(tool: string, output: string): CheckpointPage[] {
+  let data;
+  try { data = JSON.parse(output); } catch { return []; }
+  if (!data || typeof data !== "object") return [];
+  const pages = tool === "docdex_web_research" && Array.isArray(data.pages)
+    ? data.pages.filter((page: { evidenceType?: string } | null) => page?.evidenceType === "fetched_excerpt")
+    : (tool === "browser_open" || tool === "browser_read") && data.matchFound !== false && !data.urlTruncated
+      && data.evidenceStatus === "retrieved" && Number.isInteger(data.httpStatus) && data.httpStatus >= 200 && data.httpStatus < 300 ? [data] : [];
+  return pages.flatMap((page: { url?: unknown; content?: unknown; offset?: number; links?: { offset?: number }; httpStatus?: number }) => {
+    if (typeof page.url !== "string" || !/^https?:\/\/[^\s<>]+$/u.test(page.url) || typeof page.content !== "string" || (page.httpStatus ?? 200) >= 400) return [];
+    try { new URL(page.url); } catch { return []; }
+    const end = typeof page.links?.offset === "number" ? Math.max(0, page.links.offset - (page.offset ?? 0)) : undefined;
+    const body = page.content.slice(0, end).split(/(?:^|\n)Source links \(/u)[0];
+    // The first line in an offset read may begin halfway through a qualified claim.
+    const passage = ((page.offset ?? 0) > 0 ? body.replace(/^[^\n]*?(?:[.!?]\s+|\n|$)/u, "") : body).trim();
+    return passage ? [{ source: page.url, passage: passage.slice(0, 3000) }] : [];
+  });
+}
+
+/** The selector can identify relevant sentences, but cannot supply their
+ * wording or citation. Deliver only whole, verbatim source statements and
+ * use the request itself for open items. */
+export function checkpointAnswer(pages: CheckpointPage[], request: string, items: RequestedItem[], output: string): string | undefined {
+  let data;
+  try { data = JSON.parse(output); } catch { return; }
+  if (!Array.isArray(data?.findings)) return;
+  const lines: string[] = [], coveredItems = new Set<number>(), used = new Set<string>();
+  for (const finding of data.findings.slice(0, 8)) {
+    if (!Number.isInteger(finding?.page) || typeof finding.quote !== "string") continue;
+    const page = pages[finding.page], quote = finding.quote.trim();
+    if (!page || used.has(sourceKey(page.source)) || quote.length < 12 || quote.split(/\s+/u).length > 25 || !/[.!]$/u.test(quote)) continue;
+    const item = items.find(candidate => candidate.id === finding.item);
+    if (items.length ? !item : finding.item !== 0) continue;
+    const sentences = page.passage.split(/(?<=[.!?])\s+|\n+/u).map(part => part.trim());
+    if (!sentences.includes(quote)) continue;
+    lines.push(`${item ? item.text + " " : ""}“${quote}” (${page.source})`);
+    used.add(sourceKey(page.source));
+    if (item) coveredItems.add(item.id);
+  }
+  if (!lines.length) return;
+  const gaps = new Set(items.filter(item => !coveredItems.has(item.id)).map(item => item.text));
+  if (Array.isArray(data.unresolved)) for (const phrase of data.unresolved.slice(0, 8)) {
+    if (typeof phrase === "string" && phrase.trim().length >= 4 && phrase.length <= 240 && request.includes(phrase)) gaps.add(phrase.trim());
+  }
+  return [...lines, gaps.size ? `Unresolved when research stopped:\n${[...gaps].map(gap => "- " + gap).join("\n")}` :
+    "Research stopped before I could verify the rest of the request. Only the findings above were established."].join("\n\n");
+}
+
 /** What an investigation found, as a report, for when its answer could not be
  * written: the model service was down or the final request would have run past
  * the time limit. In cycle 6 a 41-minute investigation delivered nothing
