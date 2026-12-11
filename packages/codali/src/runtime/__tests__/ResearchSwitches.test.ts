@@ -62,11 +62,12 @@ for (const budget of [3, 14]) test(`thin delivers a cited finding on final gener
   const prompt = "Research the river crossing.\n1. When did the new ferry timetable start?\n2. What is the fare for a bicycle?";
   const url = "https://ferries.example/notice";
   const sentence = "The new ferry timetable started on 8 March 2027.";
-  const state = docdex(t, () => ({ url, content: sentence, evidenceType: "fetched_excerpt" }));
+  const passage = "This schedule applies to weekday crossings. " + sentence;
+  const state = docdex(t, () => ({ url, content: passage, evidenceType: "fetched_excerpt" }));
   const { controller, events } = await fixture(t, { name: "fixture", supportsToolCalls: true, generate: async request => {
     if (request.messages[0].content.startsWith("Select emergency research findings")) {
       const input = JSON.parse(request.messages[1].content);
-      assert.equal(input.pages[0].passage, sentence);
+      assert.equal(input.pages[0].passage, passage);
       return reply(JSON.stringify({ findings: [{ page: 0, item: input.items[0].id, quote: sentence }] }));
     }
     if (!state.searches) return search("first", "river crossing new timetable");
@@ -74,11 +75,11 @@ for (const budget of [3, 14]) test(`thin delivers a cited finding on final gener
     throw new ModelServiceError("service_unavailable", 504);
   } }, configWith({ researchMidRunDraft: false, researchStepDigest: false, researchAudit: false }, { maxInspectionSteps: 2, maxModelCalls: budget }));
   const answer = (await controller.interact(prompt)).content;
-  assert.ok(answer.includes(`“${sentence}” (${url})`));
+  assert.ok(answer.includes(`“${passage}” (${url})`));
   assert.match(answer, /Unresolved when research stopped:[\s\S]*fare for a bicycle/);
   assert.equal(events.filter(e => e.type === "research_checkpoint_saved").length, 1);
   assert.equal(events.find(e => e.type === "research_checkpoint_delivered")?.data.reason, budget === 3 ? "model_budget_exhausted" : "service_unavailable_504");
-  assert.ok(!events.some(e => ["research_draft_saved", "research_evidence_delivered", "interaction_failed"].includes(e.type)));
+  assert.ok(!events.some(e => ["research_draft_saved", "research_coverage_draft_saved", "research_evidence_delivered", "interaction_failed"].includes(e.type)));
 });
 
 for (const fault of ["inspection_closed", "tool_step_limit", "unexecuted_tool_markup", "empty_reply", "tool_budget_exhausted"]) {
