@@ -43,3 +43,16 @@ test("high and max effort leave long answers room; routes clamp to their own lim
   assert.ok(EFFORT_BUDGETS.high.maxOutputTokens >= 65_536);
   assert.ok(EFFORT_BUDGETS.max.maxOutputTokens >= 65_536);
 });
+
+test("experiment switches are optional, typed and closed to unknown names", () => {
+  const interaction = { strategy: "adaptive" };
+  assert.equal(validateOrchestrationConfig({ ...fixture(), interaction }).interaction?.experiments, undefined);
+  const experiments = { postDraft: "single", researchMidRunDraft: false, researchStepDigest: false, researchAudit: false, researchNavigation: true };
+  assert.deepEqual(validateOrchestrationConfig({ ...fixture(), interaction: { ...interaction, experiments } }).interaction?.experiments, experiments);
+  for (const bad of [{ postDraft: "off" }, { postDraft: true }, { researchAudit: "no" }, { researchNavigation: 1 }, { draftOnly: true }, "none"]) {
+    assert.throws(() => validateOrchestrationConfig({ ...fixture(), interaction: { ...interaction, experiments: bad } }), /interaction\.experiments/, JSON.stringify(bad));
+  }
+  // A switch changes the configuration hash, so two arms never share an identity.
+  const hash = (value: object) => orchestrationHash(validateOrchestrationConfig({ ...fixture(), interaction: { ...interaction, experiments: value } }));
+  assert.notEqual(hash({ postDraft: "none" }), hash({ postDraft: "single" }));
+});

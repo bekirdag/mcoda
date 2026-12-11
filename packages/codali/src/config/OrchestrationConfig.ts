@@ -84,6 +84,24 @@ export interface InteractionConfig {
   answerReview?: { enabled: boolean; binding?: string; maxOutputTokens?: number };
   /** Experimental pure arithmetic tool for reasoning turns; disabled unless explicitly enabled. */
   calculator?: boolean;
+  /** Switches for controlled comparisons. Leaving one out keeps the established behaviour. */
+  experiments?: ExperimentSwitches;
+}
+export interface ExperimentSwitches {
+  /** What follows the first complete draft of a long reasoned answer that used
+   * no web research. "full": the independent solve, the figure check and up to
+   * two audit rounds. "single": the independent solve, the figure check and one
+   * audit round. "none": the draft is delivered. Completing an answer cut at an
+   * output limit happens in every setting. */
+  postDraft?: "full" | "single" | "none";
+  /** Research turns: write and hold a draft part-way through. Default true. */
+  researchMidRunDraft?: boolean;
+  /** Research turns: remind the model each step of the sources and requested items. Default true. */
+  researchStepDigest?: boolean;
+  /** Research turns: audit the answer against the retrieved passages. Default true. */
+  researchAudit?: boolean;
+  /** Research turns: keep an opened page open for targeted reads and show the links it offers. Default false. */
+  researchNavigation?: boolean;
 }
 export interface OrchestrationConfig {
   schemaVersion: 1;
@@ -228,7 +246,7 @@ export const validateOrchestrationConfig = (input: unknown): OrchestrationConfig
   }
   if (root.interaction !== undefined) {
     const value = object(root.interaction, "interaction");
-    fields(value, ["strategy", "toolExposure", "toolSelection", "initialTools", "routerBinding", "answerBinding", "promptVersion", "routerPrompt", "answerPrompt", "maxInputChars", "historyChars", "maxOutputTokens", "maxTotalTokens", "maxModelCalls", "maxInspectionSteps", "timeoutMs", "answerReview", "routerResponseFormat", "calculator"], "interaction");
+    fields(value, ["strategy", "toolExposure", "toolSelection", "initialTools", "routerBinding", "answerBinding", "promptVersion", "routerPrompt", "answerPrompt", "maxInputChars", "historyChars", "maxOutputTokens", "maxTotalTokens", "maxModelCalls", "maxInspectionSteps", "timeoutMs", "answerReview", "routerResponseFormat", "calculator", "experiments"], "interaction");
     if (value.toolExposure !== undefined && (typeof value.toolExposure !== "string" || !["gateway", "native"].includes(value.toolExposure))) throw new Error("interaction.toolExposure: expected gateway or native");
     if (value.toolSelection !== undefined && (typeof value.toolSelection !== "string" || !["fixed", "progressive", "lexical", "semantic"].includes(value.toolSelection))) throw new Error("interaction.toolSelection: expected fixed, progressive, lexical or semantic");
     if (value.initialTools !== undefined) {
@@ -245,6 +263,12 @@ export const validateOrchestrationConfig = (input: unknown): OrchestrationConfig
     if (value.routerResponseFormat !== undefined && !["json", "json_schema"].includes(String(value.routerResponseFormat))) throw new Error("interaction.routerResponseFormat: expected json or json_schema");
     for (const key of ["routerPrompt", "answerPrompt"]) if (value[key] !== undefined && (typeof value[key] !== "string" || !String(value[key]).trim() || String(value[key]).length > 16000)) throw new Error(`interaction.${key}: expected bounded nonempty prompt`);
     for (const key of ["maxInputChars", "historyChars", "maxOutputTokens", "maxTotalTokens", "maxModelCalls", "maxInspectionSteps", "timeoutMs"]) if (value[key] !== undefined) positive(value[key], `interaction.${key}`);
+    if (value.experiments !== undefined) {
+      const switches = object(value.experiments, "interaction.experiments");
+      fields(switches, ["postDraft", "researchMidRunDraft", "researchStepDigest", "researchAudit", "researchNavigation"], "interaction.experiments");
+      if (switches.postDraft !== undefined && !["full", "single", "none"].includes(String(switches.postDraft))) throw new Error("interaction.experiments.postDraft: expected full, single or none");
+      for (const key of ["researchMidRunDraft", "researchStepDigest", "researchAudit", "researchNavigation"]) if (switches[key] !== undefined && typeof switches[key] !== "boolean") throw new Error(`interaction.experiments.${key}: expected boolean`);
+    }
     if (value.answerReview !== undefined) {
       const review = object(value.answerReview, "interaction.answerReview");
       fields(review, ["enabled", "binding", "maxOutputTokens"], "interaction.answerReview");
