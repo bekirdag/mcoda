@@ -246,3 +246,18 @@ test("the provider can follow a link from a later window and reopen an expired s
   assert.deepEqual(expired?.data.pages, []);
   assert.ok((expired?.data.closed as Array<{ reason: string }>).some(p => p.reason === "snapshot_expired"));
 });
+
+test("the next link window recovers every cut through a listing marker or URL", () => {
+  const previous = '- link "Current map"\n';
+  const address = "https://gallery.example/map";
+  const line = "  - /url: " + address;
+  const full = previous + line;
+  for (let n = 1; n < line.length; n++) {
+    const nav = new ResearchNavigation();
+    nav.note("browser_open", {}, window("map", "https://gallery.example", 0, full.slice(0, previous.length+n), full.length+5000, { links: { offset: 0, count: 1 } }));
+    const next = nav.partlyRead()[0].nextLinkOffset;
+    assert.equal(next, previous.length);
+    const read = nav.note("browser_read", {}, window("map", "https://gallery.example", next!, line+"\n", full.length+5000));
+    assert.equal(read?.visibleLinks?.[0]?.url, address);
+  }
+});

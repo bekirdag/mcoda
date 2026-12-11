@@ -67,10 +67,11 @@ export class ResearchNavigation {
     const linksShown = visibleLinks.length;
     const linkStart = page.nextLinkOffset ?? page.linkList?.offset;
     if (page.nextLinkOffset !== null && linkStart !== undefined && offset <= linkStart && offset + content.length > linkStart && nextOffset !== undefined) {
-      const partial = /(?:^|\n)[^\n]*\/url:\s*https?:\/\/\S*$/u.exec(content);
-      // Overlap a split address so the next window contains it whole.
-      const overlap = partial ? offset + partial.index + (partial[0].startsWith("\n") ? 1 : 0) : undefined;
-      page.nextLinkOffset = nextOffset !== null && overlap !== undefined && overlap > linkStart ? overlap : nextOffset;
+      // Replay the last incomplete list line, including a split in its marker
+      // or scheme. A line longer than a whole window must still make progress.
+      const lastLineOffset = offset + content.lastIndexOf("\n") + 1;
+      page.nextLinkOffset = nextOffset !== null && lastLineOffset > linkStart && lastLineOffset < offset + content.length
+        ? lastLineOffset : nextOffset;
     }
     if (content) { page.ranges.push([offset, offset + content.length]); page.shownChars = covered(page.ranges); }
     page.linksShown += linksShown;
