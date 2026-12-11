@@ -30,7 +30,8 @@ const fixture = async (t: test.TestContext, provider: Provider, config: Orchestr
   return { controller, events };
 };
 
-const prompt = "Design the returns data flow for 18 library branches returning 4,500 items a day (2 kB per scan event), keep 365 days, and show a return on the patron's account within 300 s. Latency budget is 300 seconds. Window count is 5.";
+const intervalMethod = "Upload interval equals latency budget divided by window count.";
+const prompt = "Design the returns data flow for 18 library branches returning 4,500 items a day (2 kB per scan event), keep 365 days, and show a return on the patron's account within 300 s. Latency budget is 300 seconds. Window count is 5. " + intervalMethod;
 const draft = [
   "## Volume", "The 18 branches return 4,500 items a day, which is 250 items per branch per day. Each scan event is 2 kB, so events take 9 MB per day.",
   "## Retention", "Keeping 365 days needs about 3.285 GB on the catalogue server.",
@@ -52,7 +53,7 @@ const reviewed = (passages: string[], basis: string) => passages.map((passage, e
 const intervals = ["Upload interval is 60 seconds", "Upload interval = 60 seconds"];
 const cleanCheck = JSON.stringify({
   figures: intervals.map(part => ({ claim: part + ".", operands: ["latency_budget", "window_count"], expression: "300[seconds] / 5", unit: "seconds", stated: 60 })),
-  targets: [met], conflicts: [], editChecks: reviewed(intervals, "within 300 s. Latency budget is 300 seconds. Window count is 5.")
+  methods: [{ name: "upload_interval", statement: intervalMethod }], targets: [met], conflicts: [], editChecks: reviewed(intervals, intervalMethod)
 });
 const edits = (...list: Array<[string, string]>) => JSON.stringify({ edits: list.map(([find, replace]) => ({ find, replace, reason: "fix" })) });
 const bothIntervals = edits(["Upload interval is 900 seconds", "Upload interval is 60 seconds"], ["Upload interval = 900 seconds", "Upload interval = 60 seconds"]);
@@ -293,7 +294,8 @@ test("single-round review withholds faulty draft receipts and uncertain named lo
 });
 
 test("single-round review repairs an omitted per-pass delay and the batch total that uses it", async t => {
-  const requestText = "Design the marking workflow. Passes is 4. Wait is 11 s. Count is 5. Mark is 3 s. Report pass time and batch time.";
+  const passMethod = "Pass time equals wait plus count times mark.", batchMethod = "Batch time equals passes times pass time.";
+  const requestText = "Design the marking workflow. Passes is 4. Wait is 11 s. Count is 5. Mark is 3 s. Report pass time and batch time. " + passMethod + " " + batchMethod;
   const first = "Pass time is 15 s.", second = "Batch time is 60 s.";
   const corrected = ["Pass time is 26 s.", "Batch time is 104 s."];
   const text = [requestText, first, second, "Two batches contain 8 passes.", "Record 2 identifiers per row.", "## Operations", "Log the pass identifier at intake and acknowledge the last completed label before retrying. ".repeat(37)].join("\n").trim();
@@ -309,7 +311,7 @@ test("single-round review repairs an omitted per-pass delay and the batch total 
           { claim: revised ? corrected[0] : first, operands: ["wait", "count", "mark"], expression: revised ? "11[s] + 5 * 3[s]" : "5 * 3[s]", stated: revised ? 26 : 15, unit: "s" },
           { claim: revised ? corrected[1] : second, operands: use === "expanded" ? ["passes", "wait", "count", "mark"] : ["passes", use === "circular" ? "batch_time" : use === "unrelated" ? "other_time" : "pass_time"], expression: revised ? (use === "expanded" ? "4 * (11[s] + 5 * 3[s])" : "4 * 26[s]") : "4 * 15[s]", stated: revised ? 104 : 60, unit: "s" },
           ...(!revised ? [{ claim: "Two batches contain 8 passes.", expression: "4[passes] + 4[passes]", stated: 8, unit: "passes" }] : []),
-         ], targets: [], conflicts: [], ...(revised ? { editChecks: reviewed(corrected, requestText) } : {}), quantities: [{ name: "pass_time", claim: first, stated: 15, unit: "s" }] }));
+         ], targets: [], conflicts: [], ...(revised ? { methods: [{ name: "pass_time", statement: passMethod }, { name: "batch_time", statement: batchMethod }], editChecks: reviewed(corrected, passMethod).map((row, i) => ({ ...row, basis: i === 0 ? passMethod : batchMethod })) } : {}), quantities: [{ name: "pass_time", claim: first, stated: 15, unit: "s" }] }));
       }
       if (system.includes("Internal consistency audit")) {
         const packet = JSON.parse(request.messages[1].content);
@@ -623,5 +625,51 @@ test("a scoped recheck must resolve each surviving prose occurrence against its 
     } }, configWith({ postDraft: "single" }));
     assert.equal((await controller.interact(prompt)).content, accepted ? original.replace("Upload interval is 900 seconds", intervals[0]) : original);
     assert.equal(scoped, 1);
+  }
+});
+
+test("a rechecked sum needs the governing method for this result", async t => {
+  const old = "Dispatch delay is 3 seconds.", corrected = "Dispatch delay is 5 seconds.";
+  const first = "Receipt processing is 2 seconds.", second = "Label processing is 3 seconds.";
+  const unrelated = "Review time equals receipt processing plus label processing.";
+  for (const [order, proof] of [["in parallel", "relationship"], ["in sequence", "unrelated edit basis"], ["in sequence", "unrelated method"], ["in sequence", "conflicting method"], ["in sequence", "relationship"]] as const) {
+    const relationship = "For dispatch delay, receipt processing and label processing run " + order + "; the duration ends when both finish.";
+    const requestText = [first, second, relationship, unrelated,
+      ...(proof === "conflicting method" ? [relationship.replace("in sequence", "in parallel")] : []), "Design the dispatch schedule."].join(" ");
+    const solve = { inputs: [{ name: "receipt_processing", value: 2, unit: "seconds", quote: first }, { name: "label_processing", value: 3, unit: "seconds", quote: second }],
+      quantities: [{ name: "dispatch_delay", expression: "receipt_processing + label_processing", unit: "seconds" }] };
+    const result = { figures: [{ claim: corrected, expression: "2[seconds] + 3[seconds]", operands: ["receipt_processing", "label_processing"], stated: 5, unit: "seconds" }], conflicts: [],
+      methods: [{ name: "dispatch_delay", statement: proof === "unrelated method" ? unrelated : relationship }],
+      editChecks: reviewed([corrected], proof === "unrelated edit basis" ? first : proof === "unrelated method" ? unrelated : relationship) };
+    const script = scripted([JSON.stringify({ figures: [], conflicts: [], readbacks: [old] }), JSON.stringify(result)], [edits([old, corrected])], old, JSON.stringify(solve));
+    const { controller, events } = await fixture(t, script.provider, configWith({ postDraft: "single" }));
+    const accept = order === "in sequence" && proof === "relationship";
+    assert.equal((await controller.interact(requestText)).content, accept ? corrected : old);
+    assert.deepEqual([script.seen.audits, script.seen.checks], [1, 2]);
+    if (!accept) assert.ok(events.some(event => event.type === "consistency_answer_audit_rejected"));
+  }
+});
+
+test("a governing fact in the draft needs independent source support", async t => {
+  t.mock.method(DocdexClient.prototype, "initialize", async () => ({ repoId: "fixture" }));
+  t.mock.method(DocdexClient.prototype, "waitForIndex", async () => ({ num_docs: 1 }));
+  let passage = "";
+  t.mock.method(DocdexClient.prototype, "webResearch", async () => ({ pages: [{ url: "https://sorter.example/handbook", content: passage }] }));
+  const initial = draft + "\n" + intervalMethod;
+  const question = prompt.replace(intervalMethod, "Consult the sorter handbook.");
+  for (const backed of [false, true]) {
+    passage = backed ? intervalMethod : "The sorter marks each return as received.";
+    const script = scripted([draftCheck, cleanCheck], [bothIntervals], initial);
+    let opened = false;
+    const { controller, events } = await fixture(t, { ...script.provider, generate: async request => {
+      if (!opened) {
+        opened = true;
+        return { ...reply(""), toolCalls: [{ id: "handbook", name: "codali", args: { name: "docdex_web_research", args: { query: "sorter handbook" } } }] };
+      }
+      return script.provider.generate(request);
+    } }, configWith({ postDraft: "single" }), true);
+    const answer = (await controller.interact(question)).content;
+    assert.equal(answer, backed ? initial.replace("Upload interval is 900 seconds", intervals[0]).replace("Upload interval = 900 seconds", intervals[1]) : initial);
+    assert.ok(events.some(e => e.type === "research_evidence"));
   }
 });

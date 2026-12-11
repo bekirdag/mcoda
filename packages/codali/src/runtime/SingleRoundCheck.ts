@@ -61,7 +61,7 @@ export function singleRoundLookup(solve: IndependentSolve, found: DraftQuantity[
 
 export const SINGLE_SOLVE_NOTE = `
 Use names that match the request's explicit field labels ("Pass time" is pass_time). Quote each complete input declaration, including its subject and unit. For textual stipulations return a readbacks list of complete, verbatim request statements assigning a named field. For calculations give formulas over named inputs or other named quantities.`;
-export const SINGLE_RECHECK_PROMPT = `Check the draft's arithmetic and consistency after a scoped edit. Return only JSON. For each calculation give claim (exact quote), expression (arithmetic with physical or counted units in square brackets on its inputs), stated (the value written in the passage), and unit (the result unit copied from the passage). For each calculated result copy its complete labeled assertion as claim. Add operands, the ordered list of independent input or quantity names for the numeric literals in expression. Expanded or chained formulas may be used; recheck every intermediate quantity you use. For each conflict give first and second (exact statements) and why.
+export const SINGLE_RECHECK_PROMPT = `Check the draft's arithmetic and consistency after a scoped edit. Return only JSON. For each calculation give claim (exact quote), expression (arithmetic with physical or counted units in square brackets on its inputs), stated (the value written in the passage), and unit (the result unit copied from the passage). For each calculated result copy its complete labeled assertion as claim. Add operands, the ordered list of independent input or quantity names for the numeric literals in expression. Expanded or chained formulas may be used; recheck every intermediate quantity you use. For each derived field and each intermediate it uses, add a methods entry with its name and statement, a complete governing relationship quoted verbatim from the request or from an unchanged draft fact also stated in a retrieved passage. The statement must bind the result, the operands and the operator (for example "Travel time equals distance divided by speed." or "For total delay, setup and transfer run in sequence; the duration ends when both finish."). Quoting just the numerical input values is insufficient. Use that governing statement as the edit's basis. For each conflict give first and second (exact statements) and why.
 Recheck only these edits, their dependencies (including conclusions and repeated mentions), and any conflicting occurrences. Each numbered edit needs one editChecks entry. Copy its complete replacement into passage. Set supported true only if EVERY changed assertion follows from the request or unchanged facts and the rest of the answer still agrees. Give basis as an exact supporting quote from the request or the original unchanged text, and explain the inference briefly in reason. Preserve the wording of calculations when substituting corrected numbers. Use a directly quoted basis for changes to other assertions. List exact quotes of dependent or repeated claims elsewhere in dependents, or [] if none. Recompute each changed number and each dependent calculation in figures, with the exact passage as claim and units on the operands. For a stipulated value, quote the stipulation in basis. Include each still-present possibleDependentClaims passage in figures even if its value stayed the same. Return conflicts relevant to the edits only, including ones between two unchanged passages that now conflict. Return valid JSON with figures, conflicts and editChecks. Example entry shape: {"edit":0,"passage":"...","supported":true,"basis":"...","reason":"...","dependents":[]}. For each supplied occurrence copy its edit, position, quantity and entire passage into occurrenceChecks. Return relation "same", "different" or "unknown"; for "different" give subject, the exact leading noun phrase of its assertion, excluding a heading. Silent or ambiguous occurrences leave the draft in place. If support or coverage is uncertain, mark the edit unsupported.`;
 
 
@@ -187,9 +187,61 @@ export function groundedSolve(solve: IndependentSolve, request: string, raw: str
   return { inputs: [...inputs.values()], quantities: [...valid], readbacks, requestedQuantities: solve.quantities.length };
 }
 
+/** Read an equation from a complete source statement. Only named operands,
+ * arithmetic operators and parentheses are executable. A serial duration
+ * statement is an alternative spelling of addition for two named activities. */
+function governingTree(quote: string, quantity: string, unit: string | undefined, names: Map<string, string>): string | undefined {
+  const source = assertion(quote).toLowerCase();
+  const equation = /^(.+?) (?:equals|=) (.+)$/u.exec(source);
+  if (equation && identity(equation[1]) === identity(quantity)) {
+    let body = equation[2].replace(/\b(?:divided by|multiplied by|times|plus|minus)\b/gu, word =>
+      word === "divided by" ? "/" : word === "minus" ? "-" : word === "plus" ? "+" : "*");
+    // Each space-separated operand is one complete named field; unknown prose
+    // or an extra qualifier cannot be removed to manufacture a formula.
+    body = body.replace(/[a-z_][a-z0-9_]*(?:\s+[a-z_][a-z0-9_]*)*/gu, words => names.get(identity(words)) ?? "?");
+    return formula(body, name => names.has(identity(name)) ? name : undefined);
+  }
+  const pair = /^for (.+?), (.+?) and (.+?) run (in sequence|in parallel); the duration ends when both finish$/u.exec(source);
+  if (!pair || identity(pair[1]) !== identity(quantity)) return undefined;
+  const dims = Object.entries(parseUnit(unit, "bytes", true)?.dims ?? {}).filter(([, value]) => value);
+  if (dims.length !== 1 || dims[0][0] !== "time" || dims[0][1] !== 1) return undefined;
+  const left = names.get(identity(pair[2])), right = names.get(identity(pair[3]));
+  if (!left || !right || left === right) return undefined;
+  return pair[4] === "in sequence" ? `(${left}+${right})` : `max(${left},${right})`;
+}
+
+/** Verify each method independently of its inputs and numerical result. The
+ * source must establish the operator and the roles in this specific result.
+ * Missing methods anywhere in a chain prevent that chain from certifying edits. */
+function checkedMethods(solve: IndependentSolve, request: string, records: unknown, unchangedFacts: string[] = []): Map<string, string> {
+  const valid = new Map<string, string>();
+  if (!Array.isArray(records)) return valid;
+  const source = new Set([...statements(request), ...unchangedFacts]);
+  const names = new Map([...solve.inputs, ...solve.quantities].map(item => [identity(item.name), item.name]));
+  const proven = new Set(solve.inputs.map(input => input.name));
+  for (let size = -1; size !== proven.size;) {
+    size = proven.size;
+    for (const q of solve.quantities) {
+      if (proven.has(q.name)) continue;
+      const rows = records.filter(row => row && row.name === q.name);
+      if (rows.length !== 1 || typeof rows[0].statement !== "string" || !source.has(rows[0].statement)) continue;
+      const expected = formula(q.expression, name => proven.has(name) ? name : undefined);
+      if (!expected || governingTree(rows[0].statement, q.name, q.unit, names) !== expected) continue;
+      if ([...source].some(claim => {
+        const relation = governingTree(claim, q.name, q.unit, names);
+        return relation !== undefined && relation !== expected;
+      })) continue;
+      proven.add(q.name);
+      valid.set(identity(q.name), rows[0].statement);
+    }
+  }
+  return valid;
+}
+
 export function verifiedClaims(solve: IndependentSolve, request: string, draft: string, raw: string, check: AnswerCheck): Set<string> {
-  const figures = parsedObject(raw)?.figures;
-  return Array.isArray(figures) ? namedReceipts(solve, request, draft, figures, check) : new Set();
+  const parsed = parsedObject(raw), figures = parsed?.figures;
+  const methods = checkedMethods(solve, request, parsed?.methods);
+  return Array.isArray(figures) ? new Set([...namedReceipts(solve, request, draft, figures, check)].filter(claim => methods.has(readback(claim)?.key ?? ""))) : new Set();
 }
 
 type Receipt = FigureResult & { operands: string[] };
@@ -364,7 +416,7 @@ function closedOccurrences(raw: unknown, expected: Occurrence[]): boolean {
 }
 
 export function singleRevisionDefect(raw: string, fresh: AnswerCheck, request: string, original: string, revised: string,
-  edits: AnswerEdit[], required: string[], solve?: DesignSolve, previous?: AnswerCheck): string | undefined {
+  edits: AnswerEdit[], required: string[], solve?: DesignSolve, previous?: AnswerCheck, retrieved: string[] = []): string | undefined {
   const data = parsedObject(raw);
   if (original.trim().startsWith("{") && !scopedFields(original, revised, edits)) return "invalid_structured_edit";
   if (!data || !Array.isArray(data.figures) || !Array.isArray(data.conflicts) || !Array.isArray(data.editChecks)
@@ -372,9 +424,14 @@ export function singleRevisionDefect(raw: string, fresh: AnswerCheck, request: s
   // Malformed or unanchored conflicts cannot be parsed away to clear a candidate.
   if (data.conflicts.length || fresh.conflicts.length) return "unresolved_conflict";
   const proven = solve ? namedReceipts(solve, request, revised, data.figures, fresh) : new Set<string>();
+  // An unchanged draft assertion can supply a method only when a retrieved
+  // passage independently contains that same complete assertion.
+  const before = new Set(statements(original)), after = new Set(statements(revised));
+  const unchangedFacts = retrieved.flatMap(statements).filter(claim => before.has(claim) && after.has(claim));
+  const methods = solve ? checkedMethods(solve, request, data.methods, unchangedFacts) : new Map<string, string>();
   const checked = fresh.figures.filter(f => f.matches && !f.error);
   if (checked.length !== fresh.figures.length || data.figures.length !== checked.length) return "unsupported_figure";
-  if (required.some(claim => !proven.has(claim))) return "unchecked_dependency";
+  if (required.some(claim => !proven.has(claim) || !methods.has(readback(claim)?.key ?? ""))) return "unchecked_dependency";
   if (!closedOccurrences(data.occurrenceChecks, designOccurrences(original, revised, edits))) return "unresolved_occurrence";
 
   for (const [index, edit] of edits.entries()) {
@@ -402,6 +459,7 @@ export function singleRevisionDefect(raw: string, fresh: AnswerCheck, request: s
         && !edits.some(other => other.replace === claim)) return "unchecked_dependency";
     }
     if (!given && !proven.has(pair.to.text)) return "unchecked_changed_value";
+    if (!given && methods.get(pair.to.key) !== row.basis) return "unsupported_governing_relationship";
   }
   return undefined;
 }

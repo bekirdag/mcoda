@@ -11,7 +11,7 @@ import { answerTestBundle, finalCodeRerun, unmatchedExecutedCode, type ExecutedA
 import { betterHeld, definesCode, draftBeforeFailedCheck, firstDifference, heldCodeAnswer, languageOfPath, moduleBlocks, programRerun, requestAsksForCode, testRunNote, testRunSources, type ExecutedProgram, type HeldCode, type TestRunCounts } from "./CodeDeliverable.js";
 import { checkpointAnswer, ResearchFallbackEvidence, evidenceOutsideTranscript, evidenceReport, openResearchPoints, postDraftFindings, researchPacket, sameSearch, selectResearchEvidence, type ResearchPacket } from "./ResearchEvidence.js";
 import { checkCitationDelivery, CitationProvenance, linkKey, linksIn, markUnretrievedLinks } from "./CitationCheck.js";
-import { ledgerGuidance, openItems, readPageKeys, requestedItems, researchLedger, unreadCitations, type ResearchAttempt } from "./ResearchEvidence.js";
+import { ledgerGuidance, openItems, packetPages, readPageKeys, requestedItems, researchLedger, unreadCitations, type ResearchAttempt } from "./ResearchEvidence.js";
 import { retainRootCoverage } from "./PlanCoverage.js";
 import { SessionStore } from "../session/SessionStore.js";
 import { atomicWriteJson, withStateLock } from "../session/AtomicState.js";
@@ -3078,7 +3078,7 @@ export class SessionController {
         || !completeSingleExtraction(response.message.content))) return undefined;
       const extracted = checkAnswer(response.message.content, text, prompt);
       const fresh = postDraft === "single" ? singleFocus ? extracted : singleRoundCheck(extracted, text, prompt, focus?.previousText) : extracted;
-      const revisionDefect = singleFocus && singleRevisionDefect(response.message.content, fresh, prompt, singleFocus.previousText, text, singleFocus.edits, required, solve, singleFocus.previous);
+      const revisionDefect = singleFocus && singleRevisionDefect(response.message.content, fresh, prompt, singleFocus.previousText, text, singleFocus.edits, required, solve, singleFocus.previous, researchEvidence.flatMap(packetPages).map(page => page.passage));
       const check = { ...(postDraft === "single" ? { readbacks: checkedReadbacks(response.message.content, text), dependencies: draftDependencies(response.message.content, text), verified: solve && verifiedClaims(solve, prompt, text, response.message.content, fresh) } : {}), ...(revisionDefect ? { revisionDefect } : {}), ...(focused && !singleFocus ? carryForward(fresh, focus!.previous, focus!.previousText, text, focus!.edits) : fresh), ...(lookup.length ? { quantities: parseDraftQuantities(response.message.content, text) } : {}) };
       await this.emit("figure_check", { pass, figures: check.figures.length, mismatches: check.figures.filter(result => !result.matches).length,
         normalised: check.figures.filter(result => result.normalised).length, ...(focused ? { focused: true, extracted: fresh.figures.length } : {}),
