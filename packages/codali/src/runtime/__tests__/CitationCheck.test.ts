@@ -158,3 +158,32 @@ test("Markdown punctuation and escaped spaces in angle destinations cannot match
     assert.equal(checkCitations(markup, session(opened(url))).answer, markup);
   }
 });
+
+test("the JSON boundary is the complete identifier, including its final punctuation", () => {
+  const exact = "https://archive.example/entry", state = session(opened(exact));
+  for (const url of [exact + "!", exact + ".", exact + ",", exact + "?", exact + ";", exact + "(v2)"]) {
+    for (const json of [JSON.stringify({ document: url }), JSON.stringify({ [url]: 2 })]) {
+      assert.throws(() => checkCitationDelivery(json, state, "json"), /unopened URL in a structured identifier/);
+      assert.equal(checkCitationDelivery(json, session(opened(url)), "json").answer, json);
+    }
+  }
+});
+
+test("JSON narrative repairs retain supported identifiers and unrelated bytes", () => {
+  const alias = other, state = session(opened(minutes, quote, { canonicalUrl: alias }));
+  const narrative = "See [record](" + alias + ").";
+  const input = '{"note":"' + narrative + '","source":"' + alias + '","integer":9007199254740993}';
+  const checked = checkCitationDelivery(input, state, "json");
+  assert.equal(checked.answer, input.replace(narrative, narrative.replace(alias, minutes)));
+  assert.deepEqual(checked.repaired, [{ cited: alias, opened: minutes }]);
+});
+
+test("a later successful read removes precisely the adjacent runtime warning", () => {
+  const state = session(opened(minutes, quote, { canonicalUrl: other }));
+  for (const url of [minutes, other]) {
+    const checked = checkCitations("See [entry](" + url + ")" + NOTE + " (edition uncertain).", state);
+    assert.equal(checked.answer, "See [entry](" + minutes + ") (edition uncertain).");
+    assert.deepEqual(checked.unretrieved, []);
+  }
+  assert.equal(checkCitations(other + NOTE, session()).answer, other + NOTE);
+});

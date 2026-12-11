@@ -111,6 +111,12 @@ export class CitationProvenance {
     if (!page && httpUrl(requested)) this.failed.add(linkKey(requested));
   }
 
+  observedAlias(key: string): ReadPage | undefined {
+    const targets = this.aliases.get(key);
+    if (targets?.size !== 1 || this.failed.has(key) && !this.redirected.has(key)) return;
+    return this.pages.get([...targets][0]);
+  }
+
   private recordPage(data: Fields): string | undefined {
     const text = usableText(data);
     if (!httpUrl(data.url) || !text) return;
@@ -176,12 +182,13 @@ export function checkCitations(answer: string, evidence: CitationProvenance, pre
     const before = answer.slice(cursor, link.start), whole = answer.slice(link.start, link.end);
     marked += before; cursor = link.end;
     const url = link.url, key = linkKey(url);
-    if (evidence.pages.has(key)) { marked += whole; continue; }
-    const alias = evidence.aliases.get(key);
-    let target = alias?.size === 1 && (!evidence.failed.has(key) || evidence.redirected.has(key)) ? evidence.pages.get([...alias][0]) : undefined;
-    if (target && preserveDestinations) { marked += whole; continue; }
+    const warningEnd = cursor + (answer.startsWith(LINK_NOTE, cursor) ? LINK_NOTE.length : 0);
+    let target = evidence.observedAlias(key);
+    if (evidence.pages.has(key) || target && preserveDestinations) {
+      marked += whole; cursor = warningEnd; continue;
+    }
     // A real fragment cannot safely be transferred to a retyped address.
-    if (!preserveDestinations && !target && !alias && !url.includes("#") && httpUrl(key) && !evidence.failed.has(key) && !evidence.mentioned.has(key)) {
+    if (!preserveDestinations && !target && !evidence.aliases.has(key) && !url.includes("#") && httpUrl(key) && !evidence.failed.has(key) && !evidence.mentioned.has(key)) {
       const twins = candidates.get(pathShape(key));
       const candidate = twins?.size === 1 ? evidence.pages.get([...twins][0]) : undefined;
       const passage = candidate && citedPassage(before);
@@ -191,6 +198,7 @@ export function checkCitations(answer: string, evidence: CitationProvenance, pre
       }
     }
     if (target) {
+      cursor = warningEnd;
       const opened = target.url;
       if (!repaired.some(entry => entry.cited === url && entry.opened === opened)) repaired.push({ cited: url, opened });
       const destination = link.markdown && answer[link.urlStart - 1] !== "<" ? opened.replace(/[\\()]/g, "\\$&") : opened;
@@ -224,15 +232,28 @@ export function checkCitationDelivery(answer: string, evidence: CitationProvenan
     return checkCitations(answer, evidence);
   }
   const unretrieved = new Set<string>();
+  const repaired: CitationCheckResult["repaired"] = [];
   const marked = answer.replace(/"(?:\\.|[^"\\])*"/g, (raw: string, index: number) => {
     const value: string = JSON.parse(raw);
-    const checked = checkCitations(value, evidence, true);
-    if (!checked.unretrieved.length) return raw;
-    if (/^https?:\/\/\S+$/i.test(value.trim()) || /^\s*:/.test(answer.slice(index + raw.length))) fail();
+    const address = value.trim();
+    const isKey = /^\s*:/.test(answer.slice(index + raw.length));
+    if (/^https?:\/\/\S+$/i.test(address)) {
+      const key = linkKey(address);
+      if (!evidence.pages.has(key) && !evidence.observedAlias(key)) fail();
+      return raw;
+    }
+    const checked = checkCitations(value, evidence, isKey);
+    if (isKey) {
+      if (checked.unretrieved.length) fail();
+      return raw;
+    }
     for (const url of checked.unretrieved) unretrieved.add(url);
+    for (const fix of checked.repaired) {
+      if (!repaired.some(entry => entry.cited === fix.cited && entry.opened === fix.opened)) repaired.push(fix);
+    }
     return checked.answer === value ? raw : JSON.stringify(checked.answer);
   });
-  return { answer: marked, unretrieved: [...unretrieved], repaired: [] };
+  return { answer: marked, unretrieved: [...unretrieved], repaired };
 }
 
 /** Legacy exact-key API for callers that already have a set of documents read. */
