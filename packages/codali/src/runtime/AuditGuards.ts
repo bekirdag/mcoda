@@ -52,10 +52,26 @@ export const stillProtected = (guarded: FigureResult[], edits: AnswerEdit[]): Fi
   return guarded.filter(figure => !freed.has(figure));
 };
 
-/** Why an edit must be refused: it removes a protected value from the passage it replaces. */
-export const editChangesProtected = (edit: AnswerEdit, guarded: FigureResult[]): string | undefined => {
+/** Whether two passages of one text share a stretch of it: one contains the
+ * other, or the end of one is the start of the other. */
+const overlaps = (a: string, b: string): boolean => {
+  if (!a || !b) return false;
+  if (a.includes(b) || b.includes(a)) return true;
+  for (const [first, second] of [[a, b], [b, a]]) for (let length = Math.min(first.length, second.length) - 1; length >= 8; length--) if (first.endsWith(second.slice(0, length))) return true;
+  return false;
+};
+
+/** Why an edit must be refused: it removes a protected value from the passage
+ * it replaces. With `scope`, a figure is protected only in its own passage: the
+ * edit must touch the claim that states it. The same number elsewhere is
+ * another quantity (in cycle 9 a confirmed "12.5x shortfall" refused the
+ * correction of a staffing row that also read 12.5). A claim that cannot be
+ * found in the text is protected by value, as without `scope`. */
+export const editChangesProtected = (edit: AnswerEdit, guarded: FigureResult[], scope?: { text: string }): string | undefined => {
   const before = numberValues(edit.find), after = numberValues(edit.replace);
-  const hit = guarded.find(figure => contains(before, figure.stated) && !keeps(after, figure.stated));
+  const body = scope ? squash(scope.text) : "", find = scope ? squash(edit.find) : "";
+  const own = (figure: FigureResult): boolean => { if (!scope) return true; const claim = squash(figure.claim); return !claim || !body.includes(claim) || overlaps(find, claim); };
+  const hit = guarded.find(figure => contains(before, figure.stated) && !keeps(after, figure.stated) && own(figure));
   return hit ? `confirmed_figure:${hit.stated}` : undefined;
 };
 
@@ -171,10 +187,30 @@ export const conflictingEdits = (after: AnswerCheck, previousText: string, edits
   let unattributed = false;
   for (const conflict of after.conflicts) for (const side of [conflict.first, conflict.second].map(squash)) {
     if (!side || before.includes(side)) continue;
-    const culprits = edits.filter(edit => { const wrote = squash(edit.replace); return !!wrote.trim() && (wrote.includes(side) || side.includes(wrote)); });
+    const culprits = edits.filter(edit => overlaps(squash(edit.replace), side));
     if (culprits.length) culprits.forEach(edit => revert.add(edit)); else unattributed = true;
   }
   return { revert: edits.filter(edit => revert.has(edit)), unattributed };
+};
+
+/** Edits that wrote a number the re-check does not support: the re-check
+ * reads a figure in text an edit wrote, the edit put one of that claim's
+ * numbers there, and the calculator either disagrees with it beyond
+ * extraction noise or could not evaluate it at all. Matched by passage, so a
+ * number written with a magnitude word is found (in cycle 9 an edit's
+ * "27.0 M readings" was flagged at 27,000,000 and matched no edit by value).
+ * Unlike introducedFailures this does not ask whether the old value was worse:
+ * it is for a single audit round, where nothing later can settle the figure. */
+export const unsupportedEdits = (after: AnswerCheck, previousText: string, edits: AnswerEdit[]): AnswerEdit[] => {
+  const before = squash(previousText), revert = new Set<AnswerEdit>();
+  for (const figure of after.figures) {
+    if (!figure.error && (figure.matches || extractionNoise(figure))) continue;
+    const claim = squash(figure.claim);
+    if (!claim || before.includes(claim)) continue;
+    const stated = numberValues(figure.claim);
+    for (const edit of edits) if (overlaps(squash(edit.replace), claim) && added(edit).some(value => contains(stated, value))) revert.add(edit);
+  }
+  return edits.filter(edit => revert.has(edit));
 };
 
 /** A focused re-check (only the edited passages and their dependents were

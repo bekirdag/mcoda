@@ -6,7 +6,8 @@ import path from "node:path";
 import { SessionController, type SessionEvent } from "../SessionController.js";
 import { orchestrationHash, type ExperimentSwitches, type OrchestrationConfig } from "../../config/OrchestrationConfig.js";
 import type { Provider, ProviderRequest, ProviderResponse } from "../../providers/ProviderTypes.js";
-import { conflictingEdits } from "../AuditGuards.js";
+import { conflictingEdits, editChangesProtected, unsupportedEdits } from "../AuditGuards.js";
+import { checkAnswer } from "../FigureCheck.js";
 
 // Fresh variant written for the experiment switches (a library returns sorter);
 // it comes from no benchmark task.
@@ -151,4 +152,78 @@ test("an edit is tied to a contradiction only by text it wrote", () => {
   assert.deepEqual(conflictingEdits(check([{ first: "The pump runs at 40 l/min", second: "fills the tank in 5 minutes", why: "old" }]), before, [edit, other]), { revert: [], unattributed: false });
   // A new statement no edit wrote in that form: the culprit cannot be named.
   assert.deepEqual(conflictingEdits(check([{ first: "the tank fills in 3 minutes", second: "fills the tank in 5 minutes", why: "new" }]), before, [edit]), { revert: [], unattributed: true });
+});
+
+test("postDraft single protects a confirmed figure only in its own passage; the same number elsewhere can be corrected", async t => {
+  // 250 is confirmed as items per branch; the staffing line uses 250 for something else.
+  const staffing = "## Staffing\n\nEach branch needs 250 minutes of sorting a day, so one sorter covers it.";
+  const longDraft = `${draft}\n\n${staffing}`;
+  const fix = edits(["Each branch needs 250 minutes of sorting a day", "Each branch needs 375 minutes of sorting a day"]);
+  const after = JSON.stringify({ figures: [{ claim: "Each branch needs 375 minutes of sorting a day", expression: "250 * 1.5", stated: 375, unit: "" }], targets: [{ ...target, expression: "900[s]", achievedClaim: "uploaded every 900 seconds" }], conflicts: [stale] });
+  const run = async (experiments?: ExperimentSwitches) => {
+    let checks = 0;
+    const provider: Provider = { name: "fixture", supportsToolCalls: true, generate: async (request: ProviderRequest) => {
+      const system = request.messages[0]?.content ?? "";
+      if (system.startsWith("Check the draft's arithmetic")) return reply(++checks === 1 ? draftCheck : after);
+      if (/Internal consistency audit/.test(system)) return reply(fix);
+      if (system.startsWith("Solve the quantitative core")) return reply("not a solve");
+      return reply(longDraft);
+    } };
+    const { controller, events } = await fixture(t, provider, configWith(experiments));
+    return { answer: (await controller.interact(prompt)).content, audit: events.find(event => event.type === "consistency_answer_audit")! };
+  };
+  const full = await run();
+  assert.match(full.answer, /needs 250 minutes/);
+  assert.deepEqual([full.audit.data.edits, full.audit.data.refusedEdits], [0, 1]);
+  const single = await run({ postDraft: "single" });
+  assert.match(single.answer, /needs 375 minutes/); assert.match(single.answer, /250 items per branch per day/);
+  assert.deepEqual([single.audit.data.edits, single.audit.data.refusedEdits, single.audit.data.revertedEdits], [1, 0, 0]);
+});
+
+test("postDraft single undoes an edit whose new number the re-check does not support, however the number is written", async t => {
+  // The true count is 4,500 x 365 = 1.6425 M. The other edit is sound and stays.
+  const wrong = edits(["needs about 3.285 GB on the catalogue server.", "needs about 3.285 GB on the catalogue server, for 27.4 M scan events."], ["uploaded every 900 seconds", "uploaded every 60 seconds"], ["uploads run every 900 seconds", "uploads run every 60 seconds"]);
+  const flagged = JSON.stringify({ figures: [{ claim: "for 27.4 M scan events", expression: "4500 * 365", stated: 27400000, unit: "" }], targets: [met], conflicts: [] });
+  const script = scripted([draftCheck, flagged], [wrong]);
+  const { controller, events } = await fixture(t, script.provider, configWith({ postDraft: "single" }));
+  const answer = (await controller.interact(prompt)).content;
+  assert.doesNotMatch(answer, /27\.4 M/); assert.match(answer, /3\.285 GB on the catalogue server\./);
+  assert.match(answer, /uploaded every 60 seconds/); assert.match(answer, /uploads run every 60 seconds/);
+  const audit = events.find(event => event.type === "consistency_answer_audit")!;
+  assert.deepEqual([audit.data.edits, audit.data.revertedEdits, audit.data.unsupportedEdits, audit.data.conflictingEdits], [3, 1, 1, 0]);
+});
+
+test("claim-scoped protection and unsupported edits are decided by passage", () => {
+  const text = "Shortfall is 12.5x today. Stewards needed at full use: 12.5 -> 13 FTE. The hall holds 480 seats.";
+  const confirmed = checkAnswer(JSON.stringify({ figures: [{ claim: "Shortfall is 12.5x today", expression: "25 / 2", stated: 12.5, unit: "" }], targets: [], conflicts: [] }), text, "").figures;
+  const row = { find: "Stewards needed at full use: 12.5 -> 13 FTE", replace: "Stewards needed at full use: 75 FTE" };
+  const own = { find: "Shortfall is 12.5x today", replace: "Shortfall is 9x today" };
+  // By value the staffing row cannot be corrected; by passage it can, and the figure's own claim still cannot.
+  assert.equal(editChangesProtected(row, confirmed), "confirmed_figure:12.5");
+  assert.equal(editChangesProtected(row, confirmed, { text }), undefined);
+  assert.equal(editChangesProtected(own, confirmed, { text }), "confirmed_figure:12.5");
+  // An edit that starts inside the claim touches it.
+  assert.equal(editChangesProtected({ find: "12.5x today. Stewards", replace: "9x today. Stewards" }, confirmed, { text }), "confirmed_figure:12.5");
+  // A claim the text does not hold in those words falls back to protection by value.
+  assert.equal(editChangesProtected(row, confirmed.map(figure => ({ ...figure, claim: "the shortfall factor is 12.5" })), { text }), "confirmed_figure:12.5");
+
+  const wrote = { find: "The hall holds 480 seats.", replace: "The hall holds 480 seats, or 18.0 M seat-hours over 8,760 hours a year." };
+  const other = { find: "13 FTE", replace: "13 FTE (rounded up)" };
+  const before = text, revised = text.replace(wrote.find, wrote.replace).replace(other.find, other.replace);
+  const recheck = (figures: unknown[]) => checkAnswer(JSON.stringify({ figures, targets: [], conflicts: [] }), revised, "");
+  const claim = "or 18.0 M seat-hours over 8,760 hours a year";
+  // Flagged well beyond noise, in text the edit wrote, with a number the edit added: undone. The unrelated edit is not.
+  const flaggedCheck = recheck([{ claim, expression: "480 * 8760", stated: 18000000, unit: "" }]);
+  assert.deepEqual([flaggedCheck.figures[0].matches, flaggedCheck.figures[0].suspect, flaggedCheck.figures[0].error], [false, undefined, undefined]);
+  assert.deepEqual(unsupportedEdits(flaggedCheck, before, [wrote, other]), [wrote]);
+  // The calculator could not evaluate the new figure at all: also undone.
+  const unevaluated = recheck([{ claim, expression: "480 seats times hours", stated: 18000000, unit: "" }]);
+  assert.ok(unevaluated.figures[0].error);
+  assert.deepEqual(unsupportedEdits(unevaluated, before, [wrote, other]), [wrote]);
+  // Confirmed: kept.
+  assert.deepEqual(unsupportedEdits(recheck([{ claim, expression: "480 * 8760 * 4.2808", stated: 18000000, unit: "" }]), before, [wrote]), []);
+  // A flagged figure whose passage was already in the answer is not the edit's doing.
+  assert.deepEqual(unsupportedEdits(recheck([{ claim: "Shortfall is 12.5x today", expression: "30 / 2", stated: 12.5, unit: "" }]), before, [wrote, other]), []);
+  // A reworded passage that keeps its number adds no figure.
+  assert.deepEqual(unsupportedEdits(recheck([{ claim: "13 FTE (rounded up)", expression: "12.5 * 2", stated: 13, unit: "" }]), before, [other]), []);
 });

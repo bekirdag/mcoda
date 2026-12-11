@@ -54,7 +54,7 @@ import { ToolRegistry, toolDescriptorFor } from "../tools/ToolRegistry.js";
 import { createCalculatorTool } from "../tools/calculation/CalculatorTool.js";
 import { checkAnswer, FIGURE_EXTRACTION_PROMPT, numberValues, RECHECK_FOCUS_NOTE, squash, type AnswerCheck } from "./FigureCheck.js";
 import { compareWithDraft, DISAGREEMENT_RATIO, INDEPENDENT_SOLVE_PROMPT, parseDraftQuantities, parseIndependentSolve, QUANTITY_LOOKUP_RULE, unusedInputs, type Disagreement, type IndependentSolve, type SolvedInput, type SolvedQuantity } from "./IndependentSolve.js";
-import { carryForward, droppedProtected, editChangesProtected, editsToRevert, flaggedFigures, conflictingEdits, introducedFailures, openIssues, protectedFigures, stillProtected, withoutReverted } from "./AuditGuards.js";
+import { carryForward, droppedProtected, editChangesProtected, editsToRevert, flaggedFigures, conflictingEdits, introducedFailures, openIssues, protectedFigures, stillProtected, unsupportedEdits, withoutReverted } from "./AuditGuards.js";
 import { applyAnswerEdits, EDIT_FORMAT_RULE, endsInsideMarkup, parseAnswerEditList, structureLoss, type AnswerEdit } from "./AnswerEdits.js";
 import { SELF_CORRECTION_FIX_PROMPT, SELF_CORRECTION_NOTE, selfCorrections } from "./SelfCorrection.js";
 import { createDeterministicTools } from "../tools/deterministic/DeterministicTools.js";
@@ -3064,7 +3064,11 @@ export class SessionController {
       if (solve && draftCheck) {
         const comparison = compareWithDraft(solve, draftCheck.quantities ?? []);
         disputes = comparison.disagreements; unstated = comparison.unstated; unused = unusedInputs(solve, draftCheck);
-        await this.emit("independent_check", { inputs: solve.inputs.length, quantities: solve.quantities.length, evaluated: lookup.length,
+        // The figure check was asked to find the solve's quantities in the draft
+        // and returned none: nothing was compared, and "never stated" is not known.
+        const lookupMissing = lookup.length > 0 && !(draftCheck.quantities ?? []).length;
+        if (lookupMissing && postDraft === "single") unstated = [];
+        await this.emit("independent_check", { ...(lookupMissing ? { lookupMissing: true } : {}), inputs: solve.inputs.length, quantities: solve.quantities.length, evaluated: lookup.length,
           unevaluated: solve.quantities.length - lookup.length, compared: comparison.compared, disagreements: disputes.map(item => ({ name: item.name, draft: item.draftValue, independent: item.independentValue })),
           unstated: unstated.length, unusedInputs: unused.map(input => input.name), draftSha256: hash(decision.reply) }, false);
       }
@@ -3132,7 +3136,7 @@ export class SessionController {
         // The draft is already a usable answer, so a bad edit must not replace it.
         // An edit that changes an input of a protected figure frees that figure
         // (and what is built on it) to change with it; the re-check judges the result.
-        const outcome = reviseFrom(text, checked, { minRatio: 0.6, maxRatio: 1.5, prose: true }, list => { const held = stillProtected(kept, list); return edit => editChangesProtected(edit, held); });
+        const outcome = reviseFrom(text, checked, { minRatio: 0.6, maxRatio: 1.5, prose: true }, list => { const held = stillProtected(kept, list); return edit => editChangesProtected(edit, held, single ? { text } : undefined); });
         const dropped = outcome.mode === "rewrite" && outcome.text !== undefined ? droppedProtected(stillProtected(kept, [{ find: text, replace: outcome.text }]), outcome.text) : [];
         if (outcome.text === undefined || dropped.length) {
           await this.emit("consistency_answer_audit_rejected", { reason: outcome.defect ?? "changed_confirmed_figures", round, mode: outcome.mode, ...(dropped.length ? { confirmedFigures: dropped.slice(0, 20) } : {}),
@@ -3152,7 +3156,7 @@ export class SessionController {
         const refused = outcome.skipped.filter(item => item.reason.startsWith("confirmed_figure")).length;
         // Re-check the revised text while time remains and undo what the audit broke.
         const after = revised !== text ? await answerCheck(revised, round + 1, outcome.mode === "edits" ? { edits: outcome.applied, previous: check, previousText: text } : undefined) : undefined;
-        let standing = after, live = outcome.mode === "edits" ? outcome.applied : [];
+        let standing = after, live = outcome.mode === "edits" ? outcome.applied : [], undone: { unsupported: number; conflicting: number } | undefined;
         // One round only: edits no re-check looked at are not delivered.
         if (single && !after && revised !== text) {
           await this.emit("consistency_answer_audit_rejected", { reason: "revision_not_rechecked", round, mode: outcome.mode, draftSha256: hash(text), draftChars: text.length, answerChars: revised.length }, false);
@@ -3175,13 +3179,17 @@ export class SessionController {
           // left behind (a figure corrected here, its old value still there),
           // so that edit is undone; all of them when the culprit cannot be named.
           if (single && outcome.mode === "edits" && revised !== text) {
-            const left = conflictingEdits(after, text, live);
-            const undo = left.unattributed ? live : left.revert;
-            if (undo.length) { revised = applyAnswerEdits(text, live.filter(edit => !undo.includes(edit))).text; reverted += undo.length; }
+            const unsupported = unsupportedEdits(after, text, live);
+            live = live.filter(edit => !unsupported.includes(edit));
+            // A statement an already undone edit wrote is gone with it; one that no edit can be tied to undoes them all.
+            const left = conflictingEdits(after, text, outcome.applied);
+            const conflicting = left.unattributed ? live : left.revert.filter(edit => live.includes(edit));
+            live = live.filter(edit => !conflicting.includes(edit));
+            if (unsupported.length || conflicting.length) { revised = applyAnswerEdits(text, live).text; reverted += unsupported.length + conflicting.length; undone = { unsupported: unsupported.length, conflicting: conflicting.length }; }
           }
         }
         await this.emit("consistency_answer_audit", { round, mode: outcome.mode, draftSha256: hash(text), answerSha256: hash(revised), changed: revised !== text,
-          ...(outcome.mode === "edits" ? { edits: outcome.applied.length, skippedEdits: outcome.skipped.length, refusedEdits: refused, revertedEdits: reverted, ...(outcome.recovered ? { recoveredEdits: true } : {}) } : {}),
+          ...(outcome.mode === "edits" ? { edits: outcome.applied.length, skippedEdits: outcome.skipped.length, refusedEdits: refused, revertedEdits: reverted, ...(undone ? { unsupportedEdits: undone.unsupported, conflictingEdits: undone.conflicting } : {}), ...(outcome.recovered ? { recoveredEdits: true } : {}) } : {}),
           rechecked: after !== undefined, reviewPasses: round + 1, scope: "model_consistency_review_not_independent_verification" }, false);
         // A partial revert does not end the audit: what the re-check still
         // finds, less what the undone edits introduced, goes to the next round.

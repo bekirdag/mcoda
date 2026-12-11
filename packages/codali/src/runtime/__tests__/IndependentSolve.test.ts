@@ -194,11 +194,13 @@ const scripted = (solveReply: string, checkReplies: string[], audit: (packet: Re
   } };
   return { provider, solves, checks, audits };
 };
-const run = async (t: test.TestContext, provider: Provider) => {
+const run = async (t: test.TestContext, provider: Provider, postDraft?: "single") => {
   const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "codali-solve-")));
   const storage = await fs.mkdtemp(path.join(os.tmpdir(), "codali-solve-state-"));
   t.after(async () => { await fs.rm(root, { recursive: true, force: true }); await fs.rm(storage, { recursive: true, force: true }); });
-  const events: SessionEvent[] = [], resolved = { config: config(), hash: orchestrationHash(config()), source: "test" };
+  const chosen = config();
+  if (postDraft) chosen.interaction = { ...chosen.interaction!, experiments: { postDraft } };
+  const events: SessionEvent[] = [], resolved = { config: chosen, hash: orchestrationHash(chosen), source: "test" };
   const controller = new SessionController({ workspaceRoot: root, storageRoot: storage, resolved, provider, docdex: false, userInstructionsPath: false, onEvent: event => events.push(event) });
   return { content: (await controller.interact(libraryPrompt)).content, events };
 };
@@ -304,4 +306,20 @@ test("an unusable solve costs one request and the audit runs as before", async t
   assert.doesNotMatch(script.checks[0].messages[0].content, /quantities: for each entry/);
   assert.equal(events.find(event => event.type === "independent_solve_failed")?.data.message, "reply is not a solve");
   assert.deepEqual((JSON.parse(script.audits[0].messages[1].content).verifiedFigures as Array<{ stated: number }>).map(item => item.stated), [0.09, 258, 0.65]);
+});
+
+test("a figure check that returns no lookup is recorded, and in a single round its quantities are not called unstated", async t => {
+  // The check reply has figures but no "quantities" entry: nothing was compared with the solve.
+  const noLookup = JSON.stringify({ figures: draftFigures, targets: [], conflicts: [] });
+  for (const mode of [undefined, "single"] as const) {
+    const script = scripted(librarySolve, [noLookup], () => JSON.stringify({ edits: [] }));
+    const { content, events } = await run(t, script.provider, mode);
+    assert.equal(content, libraryDraft);
+    const check = events.find(event => event.type === "independent_check")!;
+    assert.deepEqual([check.data.lookupMissing, check.data.compared], [true, 0]);
+    const packet = JSON.parse(script.audits[0].messages[1].content);
+    // By default the audit is still told every solved quantity is unstated; in a single round it is told nothing it does not know.
+    if (mode) assert.equal(packet.unstatedQuantities, undefined);
+    else assert.ok(Array.isArray(packet.unstatedQuantities) && packet.unstatedQuantities.length > 0);
+  }
 });
