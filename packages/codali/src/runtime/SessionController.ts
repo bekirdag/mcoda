@@ -3564,7 +3564,7 @@ export class SessionController {
      * result shows, or on which executed runs disagree, are sent back once to be
      * reconciled. Derived values (rounding, unit factors) count as shown. */
     const numericGuidance = async (decision: InteractionDecision): Promise<string | undefined> => {
-      if (decision.mode !== "answer" || researchEvidence.length || /```/.test(decision.reply) || longProse(decision)) return undefined;
+      if (postDraft !== "full" || decision.mode !== "answer" || researchEvidence.length || /```/.test(decision.reply) || longProse(decision)) return undefined;
       if (!executedResults.length && !calculationEvidence.length && !executedAnswerCode.length) {
         if (!requestNeedsComputation(prompt) || !answerValues(decision.reply, prompt).values.some(item => !backingOf(item, [], prompt))) return undefined;
         if (!canReconcile("compute")) { await this.emit("numeric_compute_skipped", { reason: reconciles.compute ? "already_requested" : "no_time_or_tools" }, false); return undefined; }

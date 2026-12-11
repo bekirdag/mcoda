@@ -403,3 +403,22 @@ test("a failed edit takes its dependent edit with it and the delivered draft byp
   assert.equal(script.seen.other, 1);
   assert.deepEqual(types(events, /self_correction/), []);
 });
+
+test("design arms do not reopen a completed numeric draft for another tool round", async t => {
+  const question = "Design a test for an entry counter. Simulate arrivals of 3, 4, 6 and 8 passengers and return JSON with the final passenger count.";
+  const first = '{"passengers":12}', settled = '{"passengers":21}';
+  for (const postDraft of ["full", "none", "single"] as const) {
+    const config = configWith({ postDraft });
+    Object.assign(config.interaction!, { strategy: "gateway", calculator: true, toolExposure: "native", toolSelection: "progressive", initialTools: ["calculate"] });
+    let calls = 0;
+    const { controller, events } = await fixture(t, { name: "fixture", supportsToolCalls: true, generate: async () => {
+      if (++calls === 1) return reply(first);
+      if (calls === 2) return { ...reply(""), toolCalls: [{ id: "count", name: "calculate", args: { expression: "3+4+6+8" } }] };
+      return reply(settled);
+    } }, config);
+    assert.equal((await controller.interact(question)).content, postDraft === "full" ? settled : first);
+    const reconciled = events.filter(event => event.type === "numeric_reconcile_requested");
+    if (postDraft === "full") assert.ok(reconciled.some(event => event.data.reason === "computation_without_execution"));
+    else { assert.equal(calls, 1); assert.deepEqual(reconciled, []); }
+  }
+});
