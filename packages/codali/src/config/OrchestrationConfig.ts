@@ -110,7 +110,13 @@ export interface ExperimentSwitches {
   /** Research turns: audit the answer against the retrieved passages. Default
    * true. Off: the answer's citations are still checked against the pages opened. */
   researchAudit?: boolean;
-  /** Research turns: keep an opened page open for targeted reads and show the links it offers. Default false. */
+  /** Research turns, default false. On: each page result says where the page's
+   * link list starts; every research step lists the pages opened whose text
+   * was only partly shown, with advice to read on by keyword or follow a
+   * listed link before searching again; the digest no longer says not to
+   * fetch a consulted source again. Each page read, each note and each search
+   * made while a page still had unseen text is recorded as an event. Nothing
+   * is blocked, and the request's item list is not used. */
   researchNavigation?: boolean;
 }
 export interface OrchestrationConfig {

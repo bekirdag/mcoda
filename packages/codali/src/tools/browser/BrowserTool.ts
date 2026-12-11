@@ -167,7 +167,17 @@ export async function captureDirect(url: string, scope: "main" | "page", signal?
   return { ...base, title: converted.title.slice(0, 1000), scope: converted.scope, format: "http_text", content: converted.content.slice(0, 1000000), truncated: response.truncated || converted.content.length > 1000000 };
 }
 
-export function createBrowserTools(options: { executablePath?: string; timeoutMs?: number; directTimeoutMs?: number; fetcher?: typeof fetch; pythonRoot?: string } = {}): ToolDefinition[] {
+/** Where a snapshot's link list starts and how many links it holds (the list is appended after the page's text). */
+export const snapshotLinkList = (content: string): { offset: number; count: number } | undefined => {
+  const at = content.lastIndexOf("\n\nSource links (first 128");
+  if (at < 0) return undefined;
+  const count = (content.slice(at).match(/\n- link /g) ?? []).length;
+  return count ? { offset: at + 2, count } : undefined;
+};
+
+/** `linkIndex`: each page result also says where the page's link list starts
+ * (`links: { offset, count }`), so it can be read in one call instead of paged to. */
+export function createBrowserTools(options: { executablePath?: string; timeoutMs?: number; directTimeoutMs?: number; fetcher?: typeof fetch; pythonRoot?: string; linkIndex?: boolean } = {}): ToolDefinition[] {
   let snapshot: BrowserSnapshot | undefined;
   const snapshots = new Map<string, BrowserSnapshot>();
   // Requested URL and scope to snapshot id. Long research reopened the same
@@ -186,6 +196,7 @@ export function createBrowserTools(options: { executablePath?: string; timeoutMs
     if (!snapshot) throw new ToolExecutionError("tool_invalid_args", "Open a page before reading its snapshot");
     const start = Math.min(snapshot.content.length, offset);
     let end = Math.min(snapshot.content.length, start + Math.min(maxChars, 2400));
+    const linkList = options.linkIndex ? snapshotLinkList(snapshot.content) : undefined;
     const result = { snapshotId: snapshot.id, url: snapshot.url.slice(0, 1000), title: snapshot.title.slice(0, 200), capturedAt: snapshot.capturedAt,
       httpStatus: snapshot.httpStatus, contentType: snapshot.contentType,
       evidenceStatus: snapshot.httpStatus === null ? "unknown_http_status" : snapshot.httpStatus >= 400 ? "http_error" : !snapshot.content.trim() ? "empty" : "retrieved",
@@ -193,7 +204,7 @@ export function createBrowserTools(options: { executablePath?: string; timeoutMs
       readHint: "Use browser_read with snapshotId and query to find relevant text before paging. Recent snapshots remain readable without reopening their URLs; reopening an already captured URL returns the saved snapshot.",
       source: SOURCES[snapshot.format ?? "accessibility"], ...(snapshot.notice ? { sourceNotice: snapshot.notice } : {}), scope: snapshot.scope, sectionContext: snapshotSectionContext(snapshot.content, start), offset: start,
       nextOffset: end < snapshot.content.length ? end : null, totalChars: snapshot.content.length, truncated: snapshot.truncated,
-      urlTruncated: snapshot.url.length > 1000, titleTruncated: snapshot.title.length > 200, ...extra, content: snapshot.content.slice(start, end) };
+      urlTruncated: snapshot.url.length > 1000, titleTruncated: snapshot.title.length > 200, ...(linkList ? { links: linkList } : {}), ...extra, content: snapshot.content.slice(start, end) };
     // Inspection caps serialized output at 4,000 characters. Account for JSON
     // escaping and metadata so pagination remains valid JSON after that boundary.
     while (JSON.stringify(result).length > 3800 && end > start) {
