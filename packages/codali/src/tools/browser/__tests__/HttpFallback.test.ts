@@ -97,13 +97,14 @@ test("a site that refuses the browser is still read, and the result says how", {
   // The server drops browser connections (as bot protection does) but answers a plain client.
   const server = createServer((request, response) => {
     if (request.headers["upgrade-insecure-requests"] || request.headers["sec-ch-ua"]) { request.socket.destroy(); return; }
-    response.writeHead(200, { "content-type": "text/html" }); response.end("<title>Regulator</title><main><h1>Determination</h1><p>Penalty of $49.5 million imposed on 12 March 2026.</p>" + "<p>Background.</p>".repeat(12) + "</main>");
+    response.writeHead(200, { "content-type": "text/html" }); response.end("<head><title>Regulator</title><base href=\"/registry/\"><link rel=\"canonical\" href=\"order\"></head><main><h1>Determination</h1><p>Penalty of $49.5 million imposed on 12 March 2026.</p>" + "<p>Background.</p>".repeat(12) + "</main>");
   });
   await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
   t.after(() => new Promise<void>(resolve => { server.closeAllConnections(); server.close(() => resolve()); }));
   const [open] = createBrowserTools({ executablePath: process.env.CODALI_TEST_BROWSER_BINARY });
   const data = JSON.parse((await open.handler({ url: `http://127.0.0.1:${(server.address() as { port: number }).port}/determination` }, { workspaceRoot: "." })).output);
   assert.equal(data.evidenceStatus, "retrieved");
+  assert.equal(data.canonicalUrl, new URL("/registry/order", data.url).href);
   assert.match(data.content, /Penalty of \$49\.5 million imposed on 12 March 2026/);
   assert.match(data.source, /direct HTTP fetch without a browser/);
   assert.match(data.sourceNotice, /browser could not load this page/);
@@ -166,4 +167,12 @@ test("direct HTML receipts resolve one genuine canonical declaration against the
     const page = await captureDirect(url, "main", undefined, { fetcher: async () => new Response(html, { headers: { "content-type": "text/html" } }) });
     assert.equal(page.canonicalUrl, expected);
   }
+});
+
+test("malformed tag-like text cannot create a canonical declaration", async () => {
+  const html = '<head>< link rel="canonical" href="/fake"></head><body>Records.</body>';
+  const page = await captureDirect("https://harbour.example/records", "main", undefined, {
+    fetcher: async () => new Response(html, { headers: { "content-type": "text/html" } }),
+  });
+  assert.equal(page.canonicalUrl, undefined);
 });

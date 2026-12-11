@@ -15,11 +15,12 @@ function* destinations(text: string, exact?: (url: string) => boolean): Generato
     const prefix = match[0].replace(/https?:\/\/$/i, "");
     const markdown = prefix.startsWith("["), angle = prefix.endsWith("<");
     const urlStart = start + prefix.length;
+    const delimiter = angle ? /[\r\n<>]/ : markdown ? /[\s<>]/ : /[\s<>\x22\x27\x60\\[\]]/;
     let end = starts.lastIndex, depth = 0;
     while (end < text.length) {
       const c = text[end];
       if (c === "\\" && markdown && /[\\()[\]<>]/.test(text[end + 1] ?? " ")) { end += 2; continue; }
-      if (/[\s<>\x22\x27\x60\\]/.test(c) || (!angle && !markdown && /[\[\]]/.test(c))) break;
+      if (delimiter.test(c)) break;
       if (!angle && c === "(") depth++;
       if (!angle && c === ")" && depth-- === 0) break;
       end++;

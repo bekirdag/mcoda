@@ -147,3 +147,14 @@ test("structured delivery preserves supported URL identifiers and refuses to rew
   assert.equal(once, "See [new record](" + retyped + ")" + NOTE + ".");
   assert.equal(checkCitationDelivery(once, state, "text").answer, once);
 });
+
+test("Markdown punctuation and escaped spaces in angle destinations cannot match an opened prefix", () => {
+  const prefix = "https://harbour.example/archive";
+  for (const [markup, url] of [
+    ["[edition](" + prefix + "'s)", prefix + "'s"],
+    ["[edition](<" + prefix + " v2>)", prefix + "%20v2"],
+  ]) {
+    assert.equal(checkCitations(markup, session(opened(prefix))).answer, markup + NOTE);
+    assert.equal(checkCitations(markup, session(opened(url))).answer, markup);
+  }
+});

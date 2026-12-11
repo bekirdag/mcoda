@@ -106,7 +106,7 @@ const firstBlock = (html: string, tag: string): string | undefined => {
  * ambiguous declarations provide no canonical identity. */
 function htmlCanonical(html: string, documentUrl: string): string | undefined {
   const head = html.slice(0, 65536), lower = head.toLowerCase();
-  const tag = /<\s*(\/?)([a-z][\w:-]*)((?:[^"'<>]|"[^"]*"|'[^']*')*)>/iy;
+  const tag = /<(\/?)([a-z][\w:-]*)((?:[^"'<>]|"[^"]*"|'[^']*')*)>/iy;
   let at = 0, base: string | undefined;
   const canonical: string[] = [];
   while (at < head.length) {
