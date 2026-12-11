@@ -49,7 +49,7 @@ test("experiment switches are optional, typed and closed to unknown names", () =
   assert.equal(validateOrchestrationConfig({ ...fixture(), interaction }).interaction?.experiments, undefined);
   const experiments = { postDraft: "single", researchMidRunDraft: false, researchStepDigest: false, researchAudit: false, researchNavigation: true };
   assert.deepEqual(validateOrchestrationConfig({ ...fixture(), interaction: { ...interaction, experiments } }).interaction?.experiments, experiments);
-  for (const bad of [{ postDraft: "off" }, { postDraft: true }, { researchAudit: "no" }, { researchNavigation: 1 }, { draftOnly: true }, "none"]) {
+  for (const bad of [{ postDraft: "off" }, { postDraft: true }, { postDraft: ["full"] }, { researchAudit: "no" }, { researchNavigation: 1 }, { draftOnly: true }, "none"]) {
     assert.throws(() => validateOrchestrationConfig({ ...fixture(), interaction: { ...interaction, experiments: bad } }), /interaction\.experiments/, JSON.stringify(bad));
   }
   // A switch changes the configuration hash, so two arms never share an identity.

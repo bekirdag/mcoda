@@ -282,7 +282,7 @@ export const validateOrchestrationConfig = (input: unknown): OrchestrationConfig
     if (value.experiments !== undefined) {
       const switches = object(value.experiments, "interaction.experiments");
       fields(switches, ["postDraft", "researchMidRunDraft", "researchStepDigest", "researchAudit", "researchNavigation"], "interaction.experiments");
-      if (switches.postDraft !== undefined && !["full", "single", "none"].includes(String(switches.postDraft))) throw new Error("interaction.experiments.postDraft: expected full, single or none");
+      if (switches.postDraft !== undefined && (typeof switches.postDraft !== "string" || !["full", "single", "none"].includes(switches.postDraft))) throw new Error("interaction.experiments.postDraft: expected full, single or none");
       for (const key of ["researchMidRunDraft", "researchStepDigest", "researchAudit", "researchNavigation"]) if (switches[key] !== undefined && typeof switches[key] !== "boolean") throw new Error(`interaction.experiments.${key}: expected boolean`);
     }
     if (value.answerReview !== undefined) {
