@@ -5,7 +5,7 @@ import { CitationProvenance, checkCitations, linkKey } from "../CitationCheck.js
 const minutes = "https://harbour.example/work/board-minutes";
 const retyped = "https://harbour.example/work/board/minutes";
 const other = "https://harbour.example/work/permit";
-const quote = "Crews moved the floating pier into the sheltered inlet";
+const quote = "On 18 March the harbour crews moved the floating pier into the sheltered inlet";
 const NOTE = " (link not opened in this session)";
 const opened = (url: string, content = quote, extra: Record<string, unknown> = {}, requested = url) => ({
   tool: "browser_open", args: { url: requested }, status: "success",
@@ -67,7 +67,7 @@ test("successful redirects and declared canonical URLs resolve to the received d
 
 test("repair requires an unambiguous receipt and a distinctive passage local to the citation", () => {
   const state = session(opened(minutes, quote + ". Cost: 54,250,000 crowns on 17 March 2026."));
-  for (const answer of [quote + " (" + retyped + ").", 'The report says “' + quote + '” [minutes](' + retyped + ")."]) {
+  for (const answer of ["“" + quote + "” (" + retyped + ").", 'The report says “' + quote + '” [minutes](' + retyped + ")."]) {
     assert.deepEqual(checkCitations(answer, state), { answer: answer.replace(retyped, minutes), repaired: [{ cited: retyped, opened: minutes }], unretrieved: [] });
   }
   for (const answer of [
@@ -89,11 +89,11 @@ test("repair requires an unambiguous receipt and a distinctive passage local to 
 });
 
 test("numeric comparisons match complete values with or without thousands separators", () => {
-  const passage = "The inland survey documented exactly 125000 samples of quartz";
+  const passage = "At Station Q18 the inland survey documented exactly 125000 samples of quartz from the northern escarpment";
   const state = session(opened(minutes, passage));
-  assert.equal(checkCitations(passage.replace("125000", "125,000") + " (" + retyped + ").", state).repaired.length, 1);
+  assert.equal(checkCitations("“" + passage.replace("125000", "125,000") + "” (" + retyped + ").", state).repaired.length, 1);
   for (const smaller of ["25,000", "12,500", "5,000", "-125,000", "125,000%"]) {
-    assert.equal(checkCitations(passage.replace("125000", smaller) + " (" + retyped + ").", state).repaired.length, 0);
+    assert.equal(checkCitations("“" + passage.replace("125000", smaller) + "” (" + retyped + ").", state).repaired.length, 0);
   }
 });
 
@@ -104,4 +104,26 @@ test("replaying persisted receipts preserves reads, observed aliases, discovery 
   const answer = [minutes, alias, other, retyped, missing].join("\n");
   assert.deepEqual(checkCitations(answer, live), checkCitations(answer, resumed));
   assert.deepEqual(checkCitations(answer, resumed).unretrieved, [other, retyped, missing]);
+});
+
+test("the checker validates complete Markdown destinations and keeps qualifications outside their delimiters", () => {
+  const prefix = "https://harbour.example/guide", full = prefix + "(v2)";
+  const upper = full.replace("https:", "HTTPS:");
+  for (const [markup, identity] of [
+    ["[Report](" + full + ")", full], ["[Report](<" + full + '> "Title")', full],
+    ["[Report](" + upper + ")", upper], ["[Report](" + prefix + "\\(v2\\))", full],
+    ["<" + full + ">", full], ["[Report](" + full + "(appendix))", full + "(appendix)"],
+  ]) {
+    assert.equal(checkCitations(markup, session(opened(prefix))).answer, markup + NOTE);
+    assert.deepEqual(checkCitations(markup, session(opened(identity))), { answer: markup, repaired: [], unretrieved: [] });
+  }
+});
+
+test("operators and generic template text cannot identify a retyped document", () => {
+  const measured = "At Station H31 the harbour inspection requires a measured depth < 30 metres before the eastern pier reopens";
+  const generic = "Please contact our office for further information";
+  for (const [page, claim] of [[measured, measured.replace("<", ">")], [generic, generic]]) {
+    assert.deepEqual(checkCitations('“' + claim + '” (' + retyped + ").", session(opened(minutes, page))).repaired, []);
+  }
+  assert.equal(checkCitations('“' + measured + '” (' + retyped + ").", session(opened(minutes, measured))).repaired.length, 1);
 });

@@ -1,8 +1,43 @@
 /** Check citations against document evidence received during this investigation. */
 const LINK_NOTE = " (link not opened in this session)";
-const LINK = /(\[[^\]\n]*\]\()?(https?:\/\/[^\s<>()\[\]"'`\\]+)(\))?/g;
 const stripPunctuation = (url: string): string => url.replace(/[.,;:!*]+$/, "");
-export const linksIn = (text: string): string[] => (text.match(/https?:\/\/[^\s<>()\[\]"'`\\]+/g) ?? []).map(stripPunctuation);
+
+interface Destination { start: number; urlStart: number; urlEnd: number; end: number; url: string; markdown: boolean }
+
+/** Locate the address and its enclosing link separately so notes never enter a
+ * destination, its optional title, or an autolink's angle brackets. */
+function* destinations(text: string, exact?: (url: string) => boolean): Generator<Destination> {
+  const starts = /(?:\[(?:\\.|[^\[\]\\\n])*\]\([ \t]*<?|<)?https?:\/\//gi;
+  for (let match; (match = starts.exec(text));) {
+    const start = match.index;
+    const prefix = match[0].replace(/https?:\/\/$/i, "");
+    const markdown = prefix.startsWith("["), angle = prefix.endsWith("<");
+    const urlStart = start + prefix.length;
+    let end = starts.lastIndex, depth = 0;
+    while (end < text.length) {
+      const c = text[end];
+      if (c === "\\" && markdown && /[\\()[\]<>]/.test(text[end + 1] ?? " ")) { end += 2; continue; }
+      if (/[\s<>\x22\x27\x60\\]/.test(c) || (!angle && !markdown && /[\[\]]/.test(c))) break;
+      if (!angle && c === "(") depth++;
+      if (!angle && c === ")" && depth-- === 0) break;
+      end++;
+    }
+    let urlEnd = end;
+    if (!markdown && !angle && !exact?.(text.slice(urlStart, end))) urlEnd = urlStart + stripPunctuation(text.slice(urlStart, end)).length;
+    if (angle && text[end] === ">") end++;
+    if (markdown) {
+      const trailer = /^[ \t]*(?:(?:"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|\((?:\\.|[^()\\\n])*\))[ \t]*)?\)/.exec(text.slice(end));
+      if (trailer) end += trailer[0].length;
+    }
+    const raw = text.slice(urlStart, urlEnd);
+    const url = markdown ? raw.replace(/\\([\\()[\]<>])/g, "$1") : raw;
+    const linkEnd = markdown || angle ? end : urlEnd;
+    yield { start, end: linkEnd, urlStart, urlEnd, url, markdown };
+    starts.lastIndex = Math.max(end, starts.lastIndex);
+  }
+}
+
+export const linksIn = (text: string): string[] => [...destinations(text)].map(link => link.url);
 
 const httpUrl = (value: unknown): value is string => {
   if (typeof value !== "string" || !/^https?:\/\//i.test(value)) return false;
@@ -39,9 +74,10 @@ const usableText = (data: Fields): string | undefined => {
   return text;
 };
 
-const words = (text: string): string[] => (text.toLowerCase().replace(/−/g, "-").match(/[+\-]?(?:\d+(?:[.,]\d+)*)(?:[%‰])?|[\p{L}\p{N}]+|[£$€¥]/gu) ?? [])
-  .map(word => word.replace(/,(?=\d{3}(?:\D|$))/g, ""));
-const wordString = (tokens: string[]): string => " " + tokens.join(" ") + " ";
+/** Preserve claim semantics, including operators, negation, units, and case.
+ * Only layout whitespace and digit-grouping commas are interchangeable. */
+const passageText = (text: string): string => text.normalize("NFC").replace(/\s+/gu, " ").trim()
+  .replace(/\b\d{1,3}(?:,\d{3})+(?:\.\d+)?\b/g, value => value.replace(/,/g, ""));
 interface ReadPage { url: string; passages: Set<string> }
 
 /** The receipt is also persisted by the controller and replayed on continuation. */
@@ -75,7 +111,7 @@ export class CitationProvenance {
     if (!httpUrl(data.url) || !text) return;
     const key = linkKey(data.url);
     const page = this.pages.get(key) ?? { url: data.url, passages: new Set<string>() };
-    page.passages.add(wordString(words(text)));
+    page.passages.add(passageText(text));
     this.pages.set(key, page);
     // Only a structured declaration from the retrieved document is an alias.
     if (httpUrl(data.canonicalUrl)) this.addAlias(data.canonicalUrl, key);
@@ -100,17 +136,26 @@ const pathShape = (key: string): string => {
   return u.origin + u.pathname.replace(/(?<=[\p{L}\p{N}])[-/](?=[\p{L}\p{N}])/gu, " ") + key.slice(u.origin.length + u.pathname.length);
 };
 
-const distinctive = (terms: string[]): boolean => terms.length >= 6 &&
-  new Set(terms.filter(term => /^\p{L}{4,}$/u.test(term))).size >= 3;
-
-/** Use the immediately preceding clause or an adjacent quotation. Dates,
- * a few shared words, and support attached to a previous citation don't identify a page. */
+/** A separator substitution needs a substantial, directly cited quotation
+ * with a specific figure or identifier. Template wording occurs on documents
+ * beyond those read during this session. */
 const citedPassage = (before: string): string | undefined => {
   const line = before.slice(before.lastIndexOf("\n") + 1).replace(/[\s([*]+$/, "");
-  const quoted = /["“]([^"“”]{20,1000})["”][\s.,)]*$/.exec(line);
-  const clause = quoted ? quoted[1] : line.split(/[;|]|[.!?]\s+|,\s+(?:and|but|whereas|while)\s+/i).at(-1)!;
-  const terms = words(clause.replace(/^\s*(?:[-*>]|\d+[.)])\s+/, ""));
-  return distinctive(terms) ? wordString(terms) : undefined;
+  const quote = /["“]([^"“”]{40,1000})["”][\s.,)]*$/.exec(line)?.[1];
+  if (!quote) return;
+  const terms = quote.match(/[\p{L}\p{N}]+/gu) ?? [];
+  const distinctiveTerms = new Set(terms.filter(term => /^\p{L}{4,}$/u.test(term)).map(term => term.toLowerCase()));
+  if (terms.length < 12 || distinctiveTerms.size < 5 || !/\b(?:\d{2,}|[A-Z]{1,6}[-:]?\d+)\b/.test(quote)) return;
+  return passageText(quote);
+};
+
+const containsPassage = (text: string, passage: string): boolean => {
+  let at = text.indexOf(passage);
+  while (at >= 0) {
+    if (!/[\p{L}\p{N}]/u.test(text[at - 1] ?? "") && !/[\p{L}\p{N}]/u.test(text[at + passage.length] ?? "")) return true;
+    at = text.indexOf(passage, at + 1);
+  }
+  return false;
 };
 
 export function checkCitations(answer: string, evidence: CitationProvenance): CitationCheckResult {
@@ -121,12 +166,12 @@ export function checkCitations(answer: string, evidence: CitationProvenance): Ci
     const shape = pathShape(key), keys = candidates.get(shape) ?? new Set<string>();
     keys.add(key); candidates.set(shape, keys);
   }
-  let previousEnd = 0;
-  const marked = answer.replace(LINK, (whole: string, open: string | undefined, raw: string, close: string | undefined, index: number) => {
-    const before = answer.slice(previousEnd, index); previousEnd = index + whole.length;
-    const url = open && close || evidence.pages.has(linkKey(raw)) ? raw : stripPunctuation(raw);
-    const key = linkKey(url);
-    if (evidence.pages.has(key)) return whole;
+  let cursor = 0, marked = "";
+  for (const link of destinations(answer, url => evidence.pages.has(linkKey(url)))) {
+    const before = answer.slice(cursor, link.start), whole = answer.slice(link.start, link.end);
+    marked += before; cursor = link.end;
+    const url = link.url, key = linkKey(url);
+    if (evidence.pages.has(key)) { marked += whole; continue; }
     const alias = evidence.aliases.get(key);
     let target = alias?.size === 1 && (!evidence.failed.has(key) || evidence.redirected.has(key)) ? evidence.pages.get([...alias][0]) : undefined;
     // A real fragment cannot safely be transferred to a retyped address.
@@ -135,19 +180,24 @@ export function checkCitations(answer: string, evidence: CitationProvenance): Ci
       const candidate = twins?.size === 1 ? evidence.pages.get([...twins][0]) : undefined;
       const passage = candidate && citedPassage(before);
       if (passage) {
-        const matching = [...evidence.pages.values()].filter(page => [...page.passages].some(text => text.includes(passage)));
+        const matching = [...evidence.pages.values()].filter(page => [...page.passages].some(text => containsPassage(text, passage)));
         if (matching.length === 1 && matching[0] === candidate) target = candidate;
       }
     }
     if (target) {
       const opened = target.url;
       if (!repaired.some(entry => entry.cited === url && entry.opened === opened)) repaired.push({ cited: url, opened });
-      return (open ?? "") + opened + raw.slice(url.length) + (close ?? "");
+      const destination = link.markdown && answer[link.urlStart - 1] !== "<" ? opened.replace(/[\\()]/g, "\\$&") : opened;
+      marked += answer.slice(link.start, link.urlStart) + destination + answer.slice(link.urlEnd, link.end);
+    } else {
+      marked += whole;
+      if (!unretrieved.includes(url)) {
+        unretrieved.push(url);
+        if (!answer.startsWith(LINK_NOTE, link.end)) marked += LINK_NOTE;
+      }
     }
-    if (unretrieved.includes(url)) return whole;
-    unretrieved.push(url);
-    return open && close ? whole + LINK_NOTE : (open ?? "") + url + LINK_NOTE + raw.slice(url.length) + (close ?? "");
-  });
+  }
+  marked += answer.slice(cursor);
   return { answer: marked, unretrieved, repaired };
 }
 
