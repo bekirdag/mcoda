@@ -1,3 +1,5 @@
+import { documentWithheld } from "../tools/browser/PageEvidence.js";
+
 /** Check citations against document evidence received during this investigation. */
 const LINK_NOTE = " (link not opened in this session)";
 const stripPunctuation = (url: string): string => url.replace(/[.,;:!*]+$/, "");
@@ -60,17 +62,15 @@ type Receipt = { tool: string; args: unknown; status: string; output?: string };
 type Fields = Record<string, unknown>;
 const fields = (value: unknown): Fields => value !== null && typeof value === "object" && !Array.isArray(value) ? value as Fields : {};
 
-const blockedTitle = /^(?:(?:403\s*[-:]?\s*)?(?:access denied|forbidden)|just a moment|checking your browser|verify (?:that )?you are human|security (?:check|checkpoint)|request blocked|captcha|log[ -]?in|sign in(?: to continue)?)\s*[.!…]*(?:\s*[|–—-].*)?$/i;
 const usableText = (data: Fields): string | undefined => {
   if (data.urlTruncated || data.matchFound === false || data.blocked === true || data.error ||
       (data.httpStatus !== undefined && (typeof data.httpStatus !== "number" || data.httpStatus < 200 || data.httpStatus >= 300)) ||
       (data.evidenceStatus !== undefined && data.evidenceStatus !== "retrieved") ||
       (data.evidenceType !== undefined && data.evidenceType !== "fetched_excerpt") ||
-      typeof data.content !== "string" || blockedTitle.test(String(data.title ?? "").trim())) return;
+      typeof data.content !== "string" || documentWithheld(data.url, data.title, data.content)) return;
   const text = data.content.split(/(?:^|\n)Source links \(first \d+, bounded; not additional retrieved evidence\):/)[0]
     .split(/\r?\n/).filter(line => !/^\s*-\s*(?:link(?:\s|:)|\/url:)/i.test(line)).join("\n").trim();
-  const opening = text.split(/\r?\n/)[0].trim();
-  if (!text || blockedTitle.test(opening) || /^(?:access denied[.!:]?\s+you (?:do not|don't) have permission|please verify (?:that )?you are human|checking your browser before accessing|enable javascript and cookies to continue)\b/i.test(opening)) return;
+  if (!text) return;
   return text;
 };
 

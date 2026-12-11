@@ -334,3 +334,24 @@ test("collapsed-section expansion never reveals text behind a toggle a reader ca
   assert.match(page.sourceNotice, /1 collapsed section was expanded/);
   assert.match(page.sourceNotice, /1 collapsed section was left closed: over the size allowed/);
 });
+
+test("an authentication redirect produces a withheld receipt and leaves the requested document qualified", { skip: !process.env.CODALI_TEST_BROWSER_BINARY, timeout: 50000 }, async t => {
+  const { CitationProvenance, checkCitations } = await import("../../../runtime/CitationCheck.js");
+  const server = createServer((req, res) => {
+    if (req.url === "/archives/report") { res.writeHead(302, { location: "/account/login" }); res.end(); return; }
+    res.writeHead(200, { "content-type": "text/html" });
+    res.end("<title>Sign in to your account</title><main>Enter your email address to continue.</main>");
+  });
+  await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => new Promise<void>(resolve => { server.closeAllConnections(); server.close(() => resolve()); }));
+  const url = 'http://127.0.0.1:' + (server.address() as {port:number}).port + '/archives/report';
+  const [open] = createBrowserTools({ executablePath: process.env.CODALI_TEST_BROWSER_BINARY });
+  const { output } = await open.handler({ url }, { workspaceRoot: "." });
+  const data = JSON.parse(output);
+  assert.equal(data.httpStatus, 200);
+  assert.equal(data.evidenceStatus, "withheld");
+  const state = new CitationProvenance();
+  // Previous versions reported a nonempty interstitial as retrieved. Historical receipts must also be classified.
+  state.observe({ tool: "browser_open", args: { url }, status: "success", output: JSON.stringify({ ...data, evidenceStatus: "retrieved" }) });
+  assert.equal(checkCitations(url, state).answer, url + " (link not opened in this session)");
+});

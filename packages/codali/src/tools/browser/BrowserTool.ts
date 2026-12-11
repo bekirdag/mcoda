@@ -1,3 +1,4 @@
+import { documentWithheld } from "./PageEvidence.js";
 import { promises as fs, constants } from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -120,7 +121,7 @@ export function snapshotContentStart(content: string): number {
 const MAX_SNAPSHOTS = 48;
 const MAX_SNAPSHOT_CHARS = 24_000_000;
 const SNAPSHOT_REUSE_MS = 30 * 60_000;
-const isErrorSnapshot = (value: BrowserSnapshot): boolean => value.httpStatus === null || value.httpStatus >= 400 || !value.content.trim();
+const isErrorSnapshot = (value: BrowserSnapshot): boolean => value.httpStatus === null || value.httpStatus >= 400 || !value.content.trim() || documentWithheld(value.url, value.title, value.content);
 
 /** Short-lived, unauthenticated browser navigation; the model never supplies JS. */
 const SOURCES: Record<NonNullable<BrowserSnapshot["format"]>, string> = {
@@ -202,7 +203,7 @@ export function createBrowserTools(options: { executablePath?: string; timeoutMs
     const result = { snapshotId: snapshot.id, url: snapshot.url.slice(0, 1000), title: snapshot.title.slice(0, 200), capturedAt: snapshot.capturedAt,
       httpStatus: snapshot.httpStatus, contentType: snapshot.contentType,
       ...(snapshot.canonicalUrl ? { canonicalUrl: snapshot.canonicalUrl } : {}),
-      evidenceStatus: snapshot.httpStatus === null ? "unknown_http_status" : snapshot.httpStatus >= 400 ? "http_error" : !snapshot.content.trim() ? "empty" : "retrieved",
+      evidenceStatus: snapshot.httpStatus === null ? "unknown_http_status" : snapshot.httpStatus >= 400 ? "http_error" : !snapshot.content.trim() ? "empty" : documentWithheld(snapshot.url, snapshot.title, snapshot.content) ? "withheld" : "retrieved",
       evidenceNotice: "Retrieval is not claim verification. Error, login/challenge, navigation-only and search/abstract pages do not establish the requested primary-source claims. Cite only claims supported by the actual captured content; otherwise report missing evidence.",
       readHint: "Use browser_read with snapshotId and query to find relevant text before paging. Recent snapshots remain readable without reopening their URLs; reopening an already captured URL returns the saved snapshot.",
       source: SOURCES[snapshot.format ?? "accessibility"], ...(snapshot.notice ? { sourceNotice: snapshot.notice } : {}), scope: snapshot.scope, sectionContext: snapshotSectionContext(snapshot.content, start), offset: start,
