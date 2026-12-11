@@ -237,8 +237,6 @@ function checkedMethods(solve: IndependentSolve, request: string, records: unkno
         const relation = governingTree(claim, q.name, q.unit, names);
         if (relation !== undefined) return relation !== expected;
         if (!observed.has(claim)) return false;
-        const named = /^(?:for (.+?),|(.+?) (?:equals|=) )/iu.exec(claim);
-        if (named) return identity(named[1] ?? named[2]) === identity(q.name);
         const words = identity(claim).match(/[a-z0-9]+/gu)?.join(" ") ?? "";
         return (" " + words + " ").includes(" " + identity(q.name) + " ");
       })) continue;

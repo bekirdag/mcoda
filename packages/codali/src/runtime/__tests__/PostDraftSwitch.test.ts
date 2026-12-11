@@ -732,6 +732,7 @@ test("a retrieved method must survive disagreement from pages outside the draft"
   for (const [body, accepted] of [
     [[serial, parallel], false], [[parallel, serial], false],
     [[serial, "Dispatch delay depends on the slower operation."], false],
+    [[serial, "For context, dispatch delay depends on the slower operation."], false],
     [[serial, parallel.replace("dispatch delay", "packaging delay")], true],
   ] as const) {
     pages = body.map((content, i) => ({ url: "https://sorter.example/rules/" + i, content }));
