@@ -2238,7 +2238,8 @@ export class SessionController {
       const delivered = request.messages.flatMap(message => {
         if (message.role !== "user" && message.role !== "tool") return [];
         const messageSha256 = hash(message.content);
-        if (!this.navigationMessages!.delete(messageSha256)) return [];
+        const key = message.role === "tool" ? `${message.toolCallId}:${messageSha256}` : messageSha256;
+        if (!this.navigationMessages!.delete(key)) return [];
         return [{ role: message.role, callId: message.toolCallId, messageSha256 }];
       });
       if (delivered.length) await this.emit("navigation_delivery", { modelRequestId: id, messages: delivered }, false);
@@ -4167,7 +4168,7 @@ export class SessionController {
           const messageSha256 = hash(content), tool = String(request.name);
           const args = argsObject(request.args);
           if (tool === "browser_open" || tool === "browser_read") {
-            this.navigationMessages!.add(messageSha256);
+            this.navigationMessages!.add(`${call.id}:${messageSha256}`);
             const shown = result.ok ? navigation.note(tool, args, data.content, { callId: call.id, messageSha256 }) : undefined;
             if (shown) await this.emit("navigation_read", { ...shown, callId: call.id, messageSha256,
               excerptSha256: hash(JSON.parse(data.content).content ?? "") }, false);

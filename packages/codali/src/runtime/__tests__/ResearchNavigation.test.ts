@@ -209,6 +209,7 @@ test("the provider can follow a link from a later window and reopen an expired s
       }
       const page = JSON.parse(envelope.content);
       if (tool.toolCallId === "reopen") return reply(`The sluice reopens on 6 September (${target}).`);
+      if (tool.toolCallId === "links-1") return call("repeat-window", "browser_read", { snapshotId: page.snapshotId, offset: page.offset });
       if (page.url === target) {
         assert.match(page.content, /reopens on 6 September/);
         evict = true; triedExpiredRead = true;
@@ -232,6 +233,12 @@ test("the provider can follow a link from a later window and reopen an expired s
   tools.set(read.name, { ...read, handler: (args, ctx) => (evict ? create()[1] : read).handler(args, ctx) });
   assert.match((await controller.interact("Research the sluice reopening date in the works notices.")).content, /6 September/);
   assert.ok(triedExpiredRead);
+  assert.equal(visible.get("links-1"), visible.get("repeat-window"));
+  for (const id of ["links-1", "repeat-window"]) {
+    const deliveries = events.filter(event => event.type === "navigation_delivery" &&
+      (event.data.messages as Array<{ callId?: string }>).some(message => message.callId === id));
+    assert.equal(deliveries.length, 1, id);
+  }
   const firstList = events.find(e => e.type === "navigation_read" && e.data.callId === "links-1")!;
   assert.ok((firstList.data.visibleLinks as Array<{ url: string }>).length > 0);
   assert.ok(!(firstList.data.visibleLinks as Array<{ url: string }>).some(link => link.url === target));
