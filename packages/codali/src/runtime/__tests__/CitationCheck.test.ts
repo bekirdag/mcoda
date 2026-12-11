@@ -213,3 +213,42 @@ test("multiline and nested Markdown labels keep valid destinations and titles wh
     assert.equal(checkCitations(link, session(opened(minutes, quote, { canonicalUrl: missing }))).answer, link.replace(missing, minutes));
   }
 });
+
+test("only the CommonMark definition applicable to a visible use can establish its receipt", () => {
+  const real = "https://archive.example/missing", decoy = "https://archive.example/read";
+  const source = "See [r].\n[r]: " + decoy + "\n\n[r]: " + real;
+  const result = checkCitations(source, session(opened(decoy)));
+  assert.deepEqual(result.unretrieved, [real]);
+  assert.ok(result.answer.startsWith("See [r]" + NOTE + "."));
+  const supported = checkCitations(source, session(opened(real), opened(decoy)));
+  assert.equal(supported.answer, source);
+});
+
+test("literal code neither consumes a visible citation warning nor rewrites a reference example", () => {
+  const missing = "https://archive.example/missing", definition = "\n\n[r]: " + missing;
+  for (const code of ["Syntax: " + String.fromCharCode(96) + "[r]" + String.fromCharCode(96) + ". ",
+    "    [r]\n\n", "~~~text\n[r]\n~~~\n\n"]) {
+    const source = code + "See [r]." + definition;
+    assert.equal(checkCitations(source, session()).answer, code + "See [r]" + NOTE + "." + definition);
+    assert.equal(checkCitations(source, session(opened(minutes, quote, {}, missing))).answer,
+      code + "See [r](<" + minutes + ">)." + definition);
+  }
+});
+
+test("a complete address displayed as code keeps its spelling and puts qualification in prose", () => {
+  const code = "`" + other + "!`";
+  assert.equal(checkCitations(code, session(opened(other))).answer, code + NOTE);
+  assert.equal(checkCitations(code + NOTE, session(opened(other + "!"))).answer, code);
+  const alias = "`" + other + "`";
+  assert.equal(checkCitations(alias, session(opened(minutes, quote, {}, other))).answer, alias);
+  const example = "`visit(" + other + ")`";
+  assert.equal(checkCitations(example, session()).answer, example);
+});
+
+test("escaped punctuation and character references in displayed prose qualify the complete address", () => {
+  const raw = "https&#58;//archive.example/report\\(east\\)?part=1&amp;lang=en";
+  const identity = "https://archive.example/report(east)?part=1&lang=en";
+  const text = "See " + raw + ".";
+  assert.equal(checkCitations(text, session()).answer, "See " + raw + NOTE + ".");
+  assert.equal(checkCitations(text, session(opened(identity))).answer, text);
+});

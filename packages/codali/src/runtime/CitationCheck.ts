@@ -1,4 +1,4 @@
-import { citationLinks, linksIn } from "./CitationLinks.js";
+import { citationLinks, linksIn, mentionedLinksIn } from "./CitationLinks.js";
 export { linksIn };
 import { documentWithheld } from "../tools/browser/PageEvidence.js";
 
@@ -58,7 +58,7 @@ export class CitationProvenance {
     const requested = tool === "browser_open" ? fields(args).url : undefined;
     let data: Fields = {};
     if (status === "success" && output) {
-      for (const link of linksIn(output)) this.mentioned.add(linkKey(link));
+      for (const link of mentionedLinksIn(output)) this.mentioned.add(linkKey(link));
       try { data = fields(JSON.parse(output)); } catch { /* A malformed receipt cannot establish a document. */ }
     }
     if (tool === "docdex_web_research") {
@@ -145,12 +145,13 @@ export function checkCitations(answer: string, evidence: CitationProvenance, pre
     marked += before; cursor = link.end;
     const url = link.url, key = linkKey(url);
     const warningEnd = cursor + (answer.startsWith(LINK_NOTE, cursor) ? LINK_NOTE.length : 0);
+    const keepIdentifier = preserveDestinations || link.preserveDestination;
     let target = evidence.observedAlias(key);
-    if (evidence.pages.has(key) || target && preserveDestinations) {
+    if (evidence.pages.has(key) || target && keepIdentifier) {
       marked += whole; cursor = warningEnd; continue;
     }
     // A real fragment cannot safely be transferred to a retyped address.
-    if (!preserveDestinations && !target && !evidence.aliases.has(key) && !url.includes("#") && httpUrl(key) && !evidence.failed.has(key) && !evidence.mentioned.has(key)) {
+    if (!keepIdentifier && !target && !evidence.aliases.has(key) && !url.includes("#") && httpUrl(key) && !evidence.failed.has(key) && !evidence.mentioned.has(key)) {
       const twins = candidates.get(pathShape(key));
       const candidate = twins?.size === 1 ? evidence.pages.get([...twins][0]) : undefined;
       const passage = candidate && citedPassage(before);

@@ -1,136 +1,150 @@
-/** Source ranges of rendered citation uses. A reference can have many uses
- * with different evidence, so editing one use must not change its definition. */
+import { fromMarkdown } from "mdast-util-from-markdown";
+
+/** Ranges refer to the original Markdown, while url is the destination a
+ * CommonMark reader resolves (including reference and character escapes). */
 export interface CitationLink {
   start: number;
   end: number;
   url: string;
+  preserveDestination?: boolean;
   replaceWith: (opened: string) => string;
 }
 
-interface Address { start: number; end: number; after: number; url: string; angle: boolean }
-interface Definition { end: number; label: string; address: Address; title: string }
+type Root = ReturnType<typeof fromMarkdown>;
+type Node = Root | Root["children"][number];
+type LinkNode = Extract<Node, { type: "link" | "linkReference" | "image" | "imageReference" }>;
+type Definition = Extract<Node, { type: "definition" }>;
 
-const labelKey = (label: string): string => label.trim().replace(/\s+/gu, " ").toUpperCase().toLowerCase();
+interface BareAddress { start: number; end: number; url: string }
 
-/** Pair brackets once. Labels may nest and may cross a single line ending. */
-const closingBrackets = (text: string): Map<number, number> => {
-  const pairs = new Map<number, number>(), stack: number[] = [];
-  const special = /\\[^\n]|\n[ \t]*\r?\n|[[\]]/g;
-  for (const token of text.matchAll(special)) {
-    const at = token.index!;
-    if (token[0] === "[") stack.push(at);
-    else if (token[0] === "]" && stack.length) pairs.set(stack.pop()!, at);
-    else if (token[0][0] === "\n") stack.length = 0;
-  }
-  return pairs;
-};
-
-const whitespace = (text: string, at: number): number => {
-  const gap = /[ \t]*(?:\r?\n[ \t]*)?/y;
-  gap.lastIndex = at;
-  return at + gap.exec(text)![0].length;
-};
-
-/** Read a balanced destination independently of its label and optional title. */
-function addressAt(text: string, at: number, markdown: boolean, exact?: (url: string) => boolean): Address | undefined {
-  const angle = text[at] === "<", start = at + Number(angle);
-  const scheme = /https?:\/\//iy;
-  scheme.lastIndex = start;
-  if (!scheme.exec(text)) return;
-  const delimiter = angle ? /[\r\n<>]/ : markdown ? /[\s<>]/ : /[\s<>\x22\x27\x60\\[\]]/;
-  let end = scheme.lastIndex, depth = 0;
-  while (end < text.length) {
-    const c = text[end];
-    if (markdown && c === "\\" && /[!-/:-@[-\x60{-~]/.test(text[end + 1] ?? " ")) { end += 2; continue; }
-    if (delimiter.test(c)) break;
-    if (!angle && c === "(") depth++;
-    if (!angle && c === ")" && depth-- === 0) break;
-    end++;
-  }
-  if (angle && text[end] !== ">") return;
-  let raw = text.slice(start, end);
-  if (!markdown && !angle && !exact?.(raw)) raw = raw.replace(/[.,;:!*]+$/, "");
-  end = start + raw.length;
-  return { start, end, after: end + Number(angle), url: markdown ? raw.replace(/\\([!-/:-@[-\x60{-~])/g, "$1") : raw, angle };
-}
-
-function titleAt(text: string, after: number): { raw: string; end: number } {
-  const start = whitespace(text, after);
-  const title = /"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\((?:\\.|[^()\\])*\)/y;
-  title.lastIndex = start;
-  const match = start > after && title.exec(text);
-  return match && !/\n[ \t]*\r?\n/.test(match[0]) ? { raw: match[0], end: title.lastIndex } : { raw: "", end: after };
-}
-
-function definitions(text: string, brackets: Map<number, number>): { byLabel: Map<string, Definition>; at: Map<number, Definition> } {
-  const byLabel = new Map<string, Definition>(), at = new Map<number, Definition>();
-  let fence = "";
-  // A definition can precede or follow its uses, and fenced examples cannot define labels.
-  const starts = /^ {0,3}(\x60{3,}|~{3,}|\[)/gm;
+/** Plain URL mentions have no markup delimiter. Keep balanced parentheses and
+ * leave sentence punctuation outside the address unless a receipt supplies it. */
+function* bareAddresses(text: string, exact?: (url: string) => boolean): Generator<BareAddress> {
+  const starts = /https?:\/\//gi;
   for (let match; (match = starts.exec(text));) {
-    const token = match[1], start = starts.lastIndex - token.length;
-    if (token !== "[") {
-      if (!fence) fence = token;
-      else if (token.startsWith(fence) && /^[ \t]*\r?(?:\n|$)/.test(text.slice(starts.lastIndex))) fence = "";
-      continue;
+    let end = starts.lastIndex, depth = 0;
+    while (end < text.length) {
+      const ch = text[end];
+      if (/[\s<>\x22\x27\x60\\[\]]/.test(ch)) break;
+      if (ch === "(") depth++;
+      if (ch === ")" && depth-- === 0) break;
+      end++;
     }
-    if (fence) continue;
-    const close = brackets.get(start);
-    if (close === undefined || text[close + 1] !== ":" || close - start > 1000) continue;
-    const address = addressAt(text, whitespace(text, close + 2), true);
-    if (!address) continue;
-    const title = titleAt(text, address.after);
-    if (!/^[ \t]*\r?(?:\n|$)/.test(text.slice(title.end))) continue;
-    const label = labelKey(text.slice(start + 1, close));
-    if (!label) continue;
-    const definition = { label, address, title: title.raw, end: title.end };
-    at.set(start, definition);
-    if (!byLabel.has(label)) byLabel.set(label, definition);
-    starts.lastIndex = title.end;
-  }
-  return { byLabel, at };
-}
-
-const angleAddress = (url: string): string => url.replace(/[<>]/g, char => encodeURIComponent(char));
-
-export function* citationLinks(text: string, exact?: (url: string) => boolean): Generator<CitationLink> {
-  const brackets = closingBrackets(text), refs = definitions(text, brackets);
-  const starts = /\[|<?https?:\/\//gi;
-  for (let match; (match = starts.exec(text));) {
-    const start = match.index;
-    const definition = refs.at.get(start);
-    if (definition) { starts.lastIndex = definition.end; continue; }
-    let address: Address | undefined, end: number, markdown = false;
-    if (match[0] === "[") {
-      const close = brackets.get(start);
-      if (close === undefined) continue;
-      if (text[close + 1] === "(") {
-        address = addressAt(text, whitespace(text, close + 2), true);
-        if (!address) continue;
-        const after = whitespace(text, titleAt(text, address.after).end);
-        if (text[after] !== ")") continue;
-        markdown = true; end = after + 1;
-      } else {
-        const explicit = text[close + 1] === "[" ? brackets.get(close + 1) : undefined;
-        const explicitLabel = explicit === undefined ? "" : text.slice(close + 2, explicit);
-        const ref = refs.byLabel.get(labelKey(explicitLabel || text.slice(start + 1, close)));
-        if (!ref) continue;
-        end = (explicit ?? close) + 1;
-        const visibleLabel = text.slice(start, close + 1);
-        yield { start, end, url: ref.address.url, replaceWith: url => visibleLabel + "(<" + angleAddress(url) + ">" + (ref.title ? " " + ref.title : "") + ")" };
-        starts.lastIndex = end;
-        continue;
-      }
-    } else {
-      address = addressAt(text, start, false, exact);
-      if (!address) continue;
-      end = address.after;
-    }
-    const prefix = text.slice(start, address.start), suffix = text.slice(address.end, end), angle = address.angle;
-    yield { start, end, url: address.url, replaceWith: url => prefix +
-      (angle ? angleAddress(url) : markdown ? url.replace(/[\\()]/g, "\\$&") : url) + suffix };
+    const raw = text.slice(match.index, end);
+    const url = exact?.(raw) ? raw : raw.replace(/[.,;:!*]+$/, "");
+    yield { start: match.index, end: match.index + url.length, url };
     starts.lastIndex = end;
   }
 }
 
-export const linksIn = (text: string): string[] => [...citationLinks(text)].map(link => link.url);
+/** Map visible URL characters to their original spelling. CommonMark can
+ * decode character references and backslash escapes inside ordinary prose. */
+function* proseAddresses(raw: string, visible: string, exact?: (url: string) => boolean): Generator<BareAddress> {
+  if (raw === visible) { yield* bareAddresses(visible, exact); return; }
+  const addresses = [...bareAddresses(visible, exact)];
+  if (!addresses.length) return;
+  // Copy non-escape characters, including block prefixes. Addresses cannot
+  // cross a line break, so those prefixes cannot be part of an address.
+  const offsets = [0];
+  let decoded = "";
+  for (const match of raw.matchAll(/\\([!-/:-@\[-`{-~])|&(?:#[xX][0-9a-fA-F]{1,6}|#\d{1,7}|[a-zA-Z][a-zA-Z0-9]{1,31});|[\s\S]/g)) {
+    let value = match[1] ?? match[0];
+    if (value.length > 1 && value.startsWith("&")) {
+      const paragraph = fromMarkdown(value).children[0];
+      if (paragraph?.type === "paragraph" && paragraph.children[0]?.type === "text") value = paragraph.children[0].value;
+    }
+    decoded += value;
+    for (let i = 0; i < value.length; i++) offsets.push(match.index! + match[0].length);
+  }
+  let at = 0;
+  for (const { url } of addresses) {
+    const start = decoded.indexOf(url, at);
+    if (start < 0) continue;
+    at = start + url.length;
+    yield { start: offsets[start], end: offsets[at], url };
+  }
+}
+
+/** Tool payloads can mention addresses in JSON or code. Discovery does not
+ * establish a read, and must not depend on a Markdown rendering of the tool. */
+export const mentionedLinksIn = (payload: string): string[] => [...bareAddresses(payload)].map(item => item.url);
+
+const escapedTitle = (title: string): string => title.replace(/[&"\r\n\\]/g, c => "&#" + c.charCodeAt(0) + ";");
+const angleAddress = (url: string): string => url.replace(/&/g, "&amp;").replace(/[<>\\]/g, c => encodeURIComponent(c));
+
+/** The parser already established the destination and whole link extent.
+ * Locate its literal spelling only to keep its existing layout on a repair. */
+function replaceLink(source: string, node: LinkNode, title: string | null | undefined, url: string): string {
+  const start = node.position!.start.offset!, end = node.position!.end.offset!;
+  const raw = source.slice(start, end), address = angleAddress(url);
+  if (raw.startsWith("<")) return "<" + address + ">";
+
+  const labelEnd = "children" in node ? (node.children.at(-1)?.position?.end.offset ?? start + 1) - start : 1;
+  const close = raw.indexOf("]", labelEnd);
+  const label = close >= 0 ? raw.slice(0, close + 1) : "[source]";
+  if (node.type === "link" || node.type === "image") {
+    const prefix = /^\]\(\s*(<?)(?=https?:\/\/)/i.exec(raw.slice(close));
+    if (prefix) {
+      const at = close + prefix[0].length, angle = prefix[1] === "<";
+      let until = at, depth = 0;
+      while (until < raw.length) {
+        const c = raw[until];
+        if (c === "\\") { until += 2; continue; }
+        if (angle ? c === ">" : /\s/.test(c) || c === ")" && depth === 0) break;
+        if (c === "(") depth++;
+        if (c === ")") depth--;
+        until++;
+      }
+      const spelling = angle ? address : address.replace(/[()]/g, "\\$&");
+      return raw.slice(0, at) + spelling + raw.slice(until);
+    }
+  }
+  // Replacing one reference use cannot alter what any other use means.
+  return label + "(<" + address + ">" + (title !== undefined && title !== null ? ' "' + escapedTitle(title) + '"' : "") + ")";
+}
+
+/** Collect link nodes and visible prose in source order. Definitions are
+ * document-wide; the first actual definition for an identifier wins. Literal
+ * code, HTML syntax, and link labels never contribute independent citations. */
+export function* citationLinks(source: string, exact?: (url: string) => boolean): Generator<CitationLink> {
+  if (!/https?:\/\//i.test(source) && !source.includes("&") && !source.includes("\\")) return;
+  const nodes: Node[] = [fromMarkdown(source)];
+  const definitions = new Map<string, Definition>();
+  const uses: Array<LinkNode | Extract<Node, { type: "text" | "inlineCode" }>> = [];
+  while (nodes.length) {
+    const node = nodes.pop()!;
+    switch (node.type) {
+      case "definition":
+        if (!definitions.has(node.identifier)) definitions.set(node.identifier, node);
+        break;
+      case "link": case "linkReference": case "image": case "imageReference": case "text": case "inlineCode":
+        uses.push(node);
+        break;
+      default:
+        if ("children" in node) for (let i = node.children.length - 1; i >= 0; i--) nodes.push(node.children[i]);
+    }
+  }
+  for (const node of uses) {
+    const start = node.position!.start.offset!, end = node.position!.end.offset!;
+    if (node.type === "inlineCode") {
+      // A complete address can be displayed verbatim as an identifier. Keep
+      // its spelling and put any qualification outside the code delimiters.
+      if (/^https?:\/\/[^\s`<>]+$/i.test(node.value) && URL.canParse(node.value)) {
+        yield { start, end, url: node.value, preserveDestination: true, replaceWith: () => source.slice(start, end) };
+      }
+      continue;
+    }
+    if (node.type === "text") {
+      const raw = source.slice(start, end);
+      for (const item of proseAddresses(raw, node.value, exact)) {
+        yield { start: start + item.start, end: start + item.end, url: item.url, replaceWith: opened => opened };
+      }
+      continue;
+    }
+    const target = "url" in node ? node : definitions.get(node.identifier);
+    if (!target || !/^https?:\/\//i.test(target.url)) continue;
+    yield { start, end, url: target.url, replaceWith: opened => replaceLink(source, node, target.title, opened) };
+  }
+}
+
+export const linksIn = (source: string): string[] => [...citationLinks(source)].map(link => link.url);
