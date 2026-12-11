@@ -306,3 +306,29 @@ test("an unusable redirect destination cannot substitute a different URL for a c
   assert.equal(checked.answer, source + NOTE);
   assert.deepEqual(checked.repaired, []);
 });
+
+test("an explicit redirect repair preserves the CommonMark hyperlink role beside punctuation and inline markup", () => {
+  const target = minutes + "?value=a b", state = session(opened(target, quote, {}, other));
+  const angle = "<" + other + ">";
+  for (const [prefix, suffix, qualified] of [
+    ["See !", ".", true], ["!", "!", true], ["See \\!", ".", false], ["See (", ").", false],
+    ["Before [adjacent]", ".", false], ["**", "**", false], ["", " [sibling](https://archive.example/sibling)", false],
+  ] as const) {
+    const source = prefix + angle + suffix;
+    const result = checkCitations(source, state);
+    const paragraph = fromMarkdown(result.answer).children[0];
+    assert.ok(paragraph?.type === "paragraph");
+    const nodes = paragraph.children.flatMap(node => node.type === "strong" ? node.children : [node]);
+    assert.ok(nodes.every(node => node.type !== "image"));
+    const link = nodes.find(node => node.type === "link");
+    assert.ok(link?.type === "link");
+    assert.equal(link.url, qualified ? other : target);
+    if (qualified) {
+      assert.equal(result.answer, prefix + angle + NOTE + suffix);
+      assert.deepEqual(result.repaired, []);
+    } else {
+      assert.deepEqual(result.repaired, [{ cited: other, opened: target }]);
+    }
+    assert.equal(checkCitations(result.answer, state).answer, result.answer);
+  }
+});

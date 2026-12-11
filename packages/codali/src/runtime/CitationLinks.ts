@@ -72,6 +72,20 @@ export const mentionedLinksIn = (payload: string): string[] => [...bareAddresses
 const escapedTitle = (title: string): string => title.replace(/[&"\r\n\\]/g, c => "&#" + c.charCodeAt(0) + ";");
 const angleAddress = (url: string): string => url.replace(/&/g, "&amp;").replace(/[<>\\]/g, c => encodeURIComponent(c));
 
+/** An explicit link can acquire a different role from neighboring Markdown.
+ * Verify the replacement in the original document before reporting a repair. */
+function rendersAsLink(markdown: string, start: number, end: number, url: string): boolean {
+  let node: Node | undefined = fromMarkdown(markdown);
+  while (node) {
+    if (node.type === "link" && node.position?.start.offset === start && node.position.end.offset === end) {
+      return node.url === url;
+    }
+    node = "children" in node ? node.children.find(child =>
+      child.position!.start.offset! <= start && child.position!.end.offset! >= end) : undefined;
+  }
+  return false;
+}
+
 /** The parser already established the destination and whole link extent.
  * Locate its literal spelling only to keep its existing layout on a repair. */
 function replaceLink(source: string, node: LinkNode, title: string | null | undefined, url: string): string | undefined {
@@ -85,7 +99,9 @@ function replaceLink(source: string, node: LinkNode, title: string | null | unde
     // Explicit Markdown destinations decode character references after the
     // delimiters are parsed, so spaces and angle brackets round-trip here.
     const destination = url.replace(/[ &<>\\]/g, c => "&#" + c.charCodeAt(0) + ";");
-    return "[source](<" + destination + ">)";
+    const replacement = "[source](<" + destination + ">)";
+    const proposed = source.slice(0, start) + replacement + source.slice(end);
+    return rendersAsLink(proposed, start, start + replacement.length, url) ? replacement : undefined;
   }
   const address = angleAddress(url);
 
