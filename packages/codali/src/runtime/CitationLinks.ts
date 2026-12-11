@@ -7,7 +7,7 @@ export interface CitationLink {
   end: number;
   url: string;
   preserveDestination?: boolean;
-  replaceWith: (opened: string) => string;
+  replaceWith: (opened: string) => string | undefined;
 }
 
 type Root = ReturnType<typeof fromMarkdown>;
@@ -74,11 +74,19 @@ const angleAddress = (url: string): string => url.replace(/&/g, "&amp;").replace
 
 /** The parser already established the destination and whole link extent.
  * Locate its literal spelling only to keep its existing layout on a repair. */
-function replaceLink(source: string, node: LinkNode, title: string | null | undefined, url: string): string {
+function replaceLink(source: string, node: LinkNode, title: string | null | undefined, url: string): string | undefined {
   const start = node.position!.start.offset!, end = node.position!.end.offset!;
   const raw = source.slice(start, end);
-  // CommonMark URI autolinks take a serialized URL literally, including "&".
-  if (raw.startsWith("<")) return "<" + new URL(url).href + ">";
+  if (raw.startsWith("<")) {
+    // A URI autolink takes its contents literally. URL serialization can
+    // change signed query bytes, even for characters allowed in an autolink.
+    if (/[\x00-\x1f\x7f]/.test(url)) return undefined;
+    if (!/[ <>]/.test(url)) return "<" + url + ">";
+    // Explicit Markdown destinations decode character references after the
+    // delimiters are parsed, so spaces and angle brackets round-trip here.
+    const destination = url.replace(/[ &<>\\]/g, c => "&#" + c.charCodeAt(0) + ";");
+    return "[source](<" + destination + ">)";
+  }
   const address = angleAddress(url);
 
   const labelEnd = "children" in node ? (node.children.at(-1)?.position?.end.offset ?? start + 1) - start : 1;

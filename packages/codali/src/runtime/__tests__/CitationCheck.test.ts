@@ -269,7 +269,8 @@ test("each unopened citation carries its qualification even when a code example 
 });
 
 test("rendered autolink and inline redirect destinations preserve opaque query keys and values", () => {
-  for (const query of ["?a=1&b=2", "?a=1&amp;b=2", "?token=X%26Y&part=1&part=2", "?token=Q+Z&tail=%2B"]) {
+  for (const query of ["?a=1&b=2", "?a=1&amp;b=2", "?token=X%26Y&part=1&part=2", "?token=Q+Z&tail=%2B",
+    "?sig=O'Brien&part=2", "?sig=O%27Brien&opaque=%2f%2F%2527"]) {
     const destination = minutes + query;
     const state = session(opened(destination, quote, {}, other));
     for (const use of ["<" + other + ">", "[report](<" + other + ">)", "[report](" + other + ")"]) {
@@ -283,4 +284,25 @@ test("rendered autolink and inline redirect destinations preserve opaque query k
       assert.equal(checkCitations(checked.answer, state).answer, checked.answer);
     }
   }
+});
+
+test("a redirect that cannot fit inside a URI autolink retains its exact destination in an explicit link", () => {
+  for (const bytes of [" ", "<x>", "\\ <x>"]) {
+    const destination = minutes + "?sig=O'Brien" + bytes + "&opaque=%2f%2F";
+    const checked = checkCitations("<" + other + ">", session(opened(destination, quote, {}, other)));
+    const paragraph = fromMarkdown(checked.answer).children[0];
+    assert.ok(paragraph?.type === "paragraph");
+    const link = paragraph.children[0];
+    assert.ok(link?.type === "link");
+    assert.equal(link.url, destination);
+    assert.deepEqual(checked.repaired, [{ cited: other, opened: destination }]);
+  }
+});
+
+test("an unusable redirect destination cannot substitute a different URL for a citation", () => {
+  const source = "<" + other + ">";
+  const target = minutes + "?sig=one" + String.fromCharCode(0) + "two";
+  const checked = checkCitations(source, session(opened(target, quote, {}, other)));
+  assert.equal(checked.answer, source + NOTE);
+  assert.deepEqual(checked.repaired, []);
 });

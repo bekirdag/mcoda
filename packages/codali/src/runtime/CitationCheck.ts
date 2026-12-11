@@ -160,11 +160,12 @@ export function checkCitations(answer: string, evidence: CitationProvenance, pre
         if (matching.length === 1 && matching[0] === candidate) target = candidate;
       }
     }
-    if (target) {
+    const replacement = target && link.replaceWith(target.url);
+    if (target && replacement !== undefined) {
       cursor = warningEnd;
       const opened = target.url;
       if (!repaired.some(entry => entry.cited === url && entry.opened === opened)) repaired.push({ cited: url, opened });
-      marked += link.replaceWith(opened);
+      marked += replacement;
     } else {
       marked += whole;
       if (!unretrieved.includes(url)) unretrieved.push(url);
