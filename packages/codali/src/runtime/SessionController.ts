@@ -3293,6 +3293,10 @@ export class SessionController {
       }
       if (decision.mode === "answer" && !researchEvidence.length && postDraft === "single") {
         if (decision.output?.format === "json" || moduleBlocks(decision.reply).length) return decision;
+        this.turnFallback = async reason => {
+          await this.emit("design_draft_delivered", { reason, draftSha256: hash(decision.reply) }, false);
+          return decision;
+        };
         return consistencyAudit(decision);
       }
       // The delivered values against the independent check, also when the last

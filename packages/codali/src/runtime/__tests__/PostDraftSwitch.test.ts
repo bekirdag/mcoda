@@ -422,3 +422,24 @@ test("design arms do not reopen a completed numeric draft for another tool round
     else { assert.equal(calls, 1); assert.deepEqual(reconciled, []); }
   }
 });
+
+test("a turn deadline during the scoped recheck delivers the completed design draft", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const config = configWith({ postDraft: "single" });
+  let checks = 0;
+  const { controller, events } = await fixture(t, { name: "fixture", supportsToolCalls: true, generate: async request => {
+    const system = request.messages[0].content;
+    if (system.startsWith("Solve the quantitative core")) return reply("not a solve");
+    if (system.includes("Internal consistency audit")) return reply(bothIntervals);
+    if (system.startsWith("Check the draft's arithmetic")) {
+      if (++checks === 1) return reply(draftCheck);
+      t.mock.timers.tick(config.interaction!.timeoutMs! + 1);
+      request.signal!.throwIfAborted();
+      return reply(cleanCheck);
+    }
+    return reply(draft);
+  } }, config);
+  assert.equal((await controller.interact(prompt)).content, draft);
+  assert.equal(checks, 2);
+  assert.equal(events.find(event => event.type === "design_draft_delivered")?.data.reason, "turn_time_limit");
+});
