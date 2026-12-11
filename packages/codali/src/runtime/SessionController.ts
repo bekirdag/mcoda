@@ -54,8 +54,8 @@ import { ToolRegistry, toolDescriptorFor } from "../tools/ToolRegistry.js";
 import { createCalculatorTool } from "../tools/calculation/CalculatorTool.js";
 import { checkAnswer, FIGURE_EXTRACTION_PROMPT, numberValues, RECHECK_FOCUS_NOTE, squash, type AnswerCheck } from "./FigureCheck.js";
 import { compareWithDraft, DISAGREEMENT_RATIO, INDEPENDENT_SOLVE_PROMPT, parseDraftQuantities, parseIndependentSolve, QUANTITY_LOOKUP_RULE, unusedInputs, type Disagreement, type IndependentSolve, type SolvedInput, type SolvedQuantity } from "./IndependentSolve.js";
-import { singleRoundCheck, singleRoundLookup } from "./SingleRoundCheck.js";
-import { carryForward, droppedProtected, editChangesProtected, editsToRevert, flaggedFigures, conflictingEdits, introducedFailures, openIssues, protectedFigures, stillProtected, unsupportedEdits, withoutReverted } from "./AuditGuards.js";
+import { completeSingleExtraction, possibleDependents, SINGLE_RECHECK_PROMPT, singleRevisionDefect, singleRoundCheck, singleRoundLookup } from "./SingleRoundCheck.js";
+import { carryForward, droppedProtected, editChangesProtected, editsToRevert, flaggedFigures, introducedFailures, openIssues, protectedFigures, stillProtected, withoutReverted } from "./AuditGuards.js";
 import { applyAnswerEdits, EDIT_FORMAT_RULE, endsInsideMarkup, parseAnswerEditList, structureLoss, type AnswerEdit } from "./AnswerEdits.js";
 import { SELF_CORRECTION_FIX_PROMPT, SELF_CORRECTION_NOTE, selfCorrections } from "./SelfCorrection.js";
 import { createDeterministicTools } from "../tools/deterministic/DeterministicTools.js";
@@ -3001,21 +3001,26 @@ export class SessionController {
       const { passages, removedValues } = editScope(edits);
       return (passages.length > 0 || removedValues.length > 0) && passages.join("").length < text.length * 0.5;
     };
-    const answerCheck = async (text: string, pass: number, focus?: { edits: AnswerEdit[]; previous: AnswerCheck | undefined; previousText: string }, lookup: SolvedQuantity[] = []): Promise<(AnswerCheck & { quantities?: ReturnType<typeof parseDraftQuantities> }) | undefined> => {
+    const answerCheck = async (text: string, pass: number, focus?: { edits: AnswerEdit[]; previous: AnswerCheck | undefined; previousText: string }, lookup: SolvedQuantity[] = []): Promise<(AnswerCheck & { quantities?: ReturnType<typeof parseDraftQuantities>; revisionDefect?: string }) | undefined> => {
       if (!checkableFigures(text)) return undefined;
       const { passages, removedValues } = editScope(focus?.edits ?? []);
       const focused = !!focus?.previous && editsAreScoped(focus.edits, text);
+      const singleFocus = postDraft === "single" && focus && focused ? focus : undefined;
+      const required = singleFocus ? possibleDependents(singleFocus.previous!, singleFocus.edits, text) : [];
       const request: ProviderRequest = { messages: [
-        { role: "system", content: `${FIGURE_EXTRACTION_PROMPT}${focused ? RECHECK_FOCUS_NOTE : ""}${lookup.length ? QUANTITY_LOOKUP_RULE : ""}` },
-        { role: "user", content: JSON.stringify({ request: prompt, draft: text, ...(focused ? { changedPassages: passages, removedValues: [...new Set(removedValues)] } : {}), ...(lookup.length ? { quantities: lookup.map(({ name, meaning, unit }) => ({ name, meaning, ...(unit ? { unit } : {}) })) } : {}) }) },
+        { role: "system", content: singleFocus ? SINGLE_RECHECK_PROMPT : `${FIGURE_EXTRACTION_PROMPT}${focused ? RECHECK_FOCUS_NOTE : ""}${lookup.length ? QUANTITY_LOOKUP_RULE : ""}` },
+        { role: "user", content: JSON.stringify({ request: prompt, draft: text, ...(focused ? { changedPassages: passages, removedValues: [...new Set(removedValues)] } : {}), ...(singleFocus ? { edits: singleFocus.edits.map(({ find, replace }, edit) => ({ edit, find, replace })), possibleDependentClaims: required } : {}), ...(lookup.length ? { quantities: lookup.map(({ name, meaning, unit }) => ({ name, meaning, ...(unit ? { unit } : {}) })) } : {}) }) },
       ], toolChoice: "none", maxTokens: Math.min(limits.maxOutputTokens, 16384), temperature: 0, signal };
       if (!auditBudget(request)) return undefined;
       await this.emit("interaction_progress", { message: pass ? "Rechecking the corrected answer's figures" : "Recomputing the answer's figures" }, false);
       const response = await optionalPass("figure_check", request);
       if (!response) return undefined;
+      if (postDraft === "single" && ((response.toolCalls ?? response.message.toolCalls ?? []).length
+        || !completeSingleExtraction(response.message.content))) return undefined;
       const extracted = checkAnswer(response.message.content, text, prompt);
-      const fresh = postDraft === "single" ? singleRoundCheck(extracted, text, prompt + "\n" + (focus?.previousText ?? text)) : extracted;
-      const check = { ...(focused ? carryForward(fresh, focus!.previous, focus!.previousText, text, focus!.edits) : fresh), ...(lookup.length ? { quantities: parseDraftQuantities(response.message.content, text) } : {}) };
+      const fresh = postDraft === "single" ? singleRoundCheck(extracted, text, prompt, focus?.previousText) : extracted;
+      const revisionDefect = singleFocus && singleRevisionDefect(response.message.content, fresh, prompt, singleFocus.previousText, text, singleFocus.edits, required);
+      const check = { ...(revisionDefect ? { revisionDefect } : {}), ...(focused && !singleFocus ? carryForward(fresh, focus!.previous, focus!.previousText, text, focus!.edits) : fresh), ...(lookup.length ? { quantities: parseDraftQuantities(response.message.content, text) } : {}) };
       await this.emit("figure_check", { pass, figures: check.figures.length, mismatches: check.figures.filter(result => !result.matches).length,
         normalised: check.figures.filter(result => result.normalised).length, ...(focused ? { focused: true, extracted: fresh.figures.length } : {}),
         unevaluated: check.figures.filter(result => result.error).length, suspect: check.figures.filter(result => result.suspect).length,
@@ -3074,7 +3079,7 @@ export class SessionController {
       if (!solve) await this.emit("independent_solve_failed", { message: "reply is not a solve" }, false);
       return solve;
     };
-    // experiments.postDraft: "none" delivers a long reasoned answer as first
+    // experiments.postDraft: "none" delivers a completed design answer as first
     // drafted; "single" allows one audit round whose edits stand only if a
     // re-check limited to them finds nothing they broke.
     const experiments = this.options.resolved.config.interaction?.experiments;
@@ -3082,17 +3087,22 @@ export class SessionController {
     if (navigation) this.navigationMessages = new Set();
     const postDraft = experiments?.postDraft ?? "full";
     const consistencyAudit = async (decision: InteractionDecision): Promise<InteractionDecision> => {
-      if (decision.mode !== "answer" || !longProse(decision)) return decision;
+      if (decision.mode !== "answer" || (postDraft !== "single" && !longProse(decision))) return decision;
       const solve = await independentSolve(decision.reply);
       const lookup = solve?.quantities.filter(quantity => quantity.value !== undefined) ?? [];
       const draftCheck = await answerCheck(decision.reply, 0, undefined, lookup);
+      if (postDraft === "single" && !draftCheck?.figures.some(figure => !figure.error && figure.computed !== undefined)) {
+        await this.emit("consistency_answer_audit_skipped", { reason: "missing_usable_draft_check", draftSha256: hash(decision.reply) }, false);
+        return decision;
+      }
       // Two methods, compared by quantity name: the draft's figure and the blind solve's.
       let disputes: Disagreement[] = [], unstated: SolvedQuantity[] = [], unused: SolvedInput[] = [];
       if (solve && draftCheck) {
         const found = draftCheck.quantities ?? [];
         const comparedSolve = postDraft === "single" ? singleRoundLookup(solve, found) : solve;
         const comparison = compareWithDraft(comparedSolve, found);
-        disputes = comparison.disagreements; unstated = comparison.unstated; unused = unusedInputs(comparedSolve, draftCheck);
+        disputes = comparison.disagreements; unstated = comparison.unstated; unused = unusedInputs(comparedSolve, postDraft === "single"
+          ? { ...draftCheck, figures: draftCheck.figures.filter(figure => !figure.error) } : draftCheck);
         // The figure check was asked to find the solve's quantities in the draft
         // and returned none: nothing was compared, and "never stated" is not known.
         const lookupMissing = lookup.length > 0 && !(draftCheck.quantities ?? []).length;
@@ -3178,7 +3188,8 @@ export class SessionController {
         // One round only: a revision is used when it can be re-checked without
         // extracting the whole answer a second time. A rewrite cannot, nor can
         // edits that cover half the text.
-        if (single && check && outcome.text !== text && (outcome.mode === "rewrite" || !editsAreScoped(outcome.applied, outcome.text))) {
+        if (single && outcome.text !== text && (outcome.mode !== "edits" || outcome.skipped.length || outcome.recovered
+          || !editsAreScoped(outcome.applied, outcome.text) || outcome.applied.reduce((sum, edit) => sum + edit.find.length, 0) >= text.length / 2)) {
           await this.emit("consistency_answer_audit_rejected", { reason: "revision_not_scoped", round, mode: outcome.mode, draftSha256: hash(text), draftChars: text.length, answerChars: outcome.text.length }, false);
           break;
         }
@@ -3188,13 +3199,18 @@ export class SessionController {
         const refused = outcome.skipped.filter(item => item.reason.startsWith("confirmed_figure")).length;
         // Re-check the revised text while time remains and undo what the audit broke.
         const after = revised !== text ? await answerCheck(revised, round + 1, outcome.mode === "edits" ? { edits: outcome.applied, previous: check, previousText: text } : undefined) : undefined;
-        let standing = after, live = outcome.mode === "edits" ? outcome.applied : [], undone: { unsupported: number; conflicting: number } | undefined;
+        let standing = after;
         // One round only: edits no re-check looked at are not delivered.
         if (single && !after && revised !== text) {
           await this.emit("consistency_answer_audit_rejected", { reason: "revision_not_rechecked", round, mode: outcome.mode, draftSha256: hash(text), draftChars: text.length, answerChars: revised.length }, false);
           break;
         }
-        if (after) {
+        if (single && after?.revisionDefect) {
+          await this.emit("consistency_answer_audit_rejected", { reason: after.revisionDefect, round, mode: outcome.mode, edits: outcome.applied.length,
+            draftSha256: hash(text), candidateSha256: hash(revised) }, false);
+          break;
+        }
+        if (after && !single) {
           // Only a verified regression of a figure an edit touched is undone;
           // a full rewrite is judged as one edit of the whole text.
           const failures = introducedFailures(after, text, check, outcome.mode === "edits" ? outcome.applied : [{ find: text, replace: revised }]);
@@ -3205,23 +3221,11 @@ export class SessionController {
               break;
             }
             const undo = editsToRevert(outcome.applied, failures);
-            if (undo.length) { live = outcome.applied.filter(edit => !undo.includes(edit)); revised = applyAnswerEdits(text, live).text; reverted = undo.length; standing = withoutReverted(after, failures); }
-          }
-          // One round only: no later round will settle a contradiction an edit
-          // left behind (a figure corrected here, its old value still there),
-          // so that edit is undone; all of them when the culprit cannot be named.
-          if (single && outcome.mode === "edits" && revised !== text) {
-            const unsupported = unsupportedEdits(after, text, live);
-            live = live.filter(edit => !unsupported.includes(edit));
-            // A statement an already undone edit wrote is gone with it; one that no edit can be tied to undoes them all.
-            const left = conflictingEdits(after, text, outcome.applied);
-            const conflicting = left.unattributed ? live : left.revert.filter(edit => live.includes(edit));
-            live = live.filter(edit => !conflicting.includes(edit));
-            if (unsupported.length || conflicting.length) { revised = applyAnswerEdits(text, live).text; reverted += unsupported.length + conflicting.length; undone = { unsupported: unsupported.length, conflicting: conflicting.length }; }
+            if (undo.length) { revised = applyAnswerEdits(text, outcome.applied.filter(edit => !undo.includes(edit))).text; reverted = undo.length; standing = withoutReverted(after, failures); }
           }
         }
         await this.emit("consistency_answer_audit", { round, mode: outcome.mode, draftSha256: hash(text), answerSha256: hash(revised), changed: revised !== text,
-          ...(outcome.mode === "edits" ? { edits: outcome.applied.length, skippedEdits: outcome.skipped.length, refusedEdits: refused, revertedEdits: reverted, ...(undone ? { unsupportedEdits: undone.unsupported, conflictingEdits: undone.conflicting } : {}), ...(outcome.recovered ? { recoveredEdits: true } : {}) } : {}),
+          ...(outcome.mode === "edits" ? { edits: outcome.applied.length, skippedEdits: outcome.skipped.length, refusedEdits: refused, revertedEdits: reverted, ...(outcome.recovered ? { recoveredEdits: true } : {}) } : {}),
           rechecked: after !== undefined, reviewPasses: round + 1, scope: "model_consistency_review_not_independent_verification" }, false);
         // A partial revert does not end the audit: what the re-check still
         // finds, less what the undone edits introduced, goes to the next round.
@@ -3253,7 +3257,7 @@ export class SessionController {
      * rejected), one bounded edit request rewrites only those passages. */
     const cleanSelfCorrections = async (decision: InteractionDecision): Promise<InteractionDecision> => {
       if (decision.mode !== "answer" || decision.output?.format === "json" || pendingReconcile) return decision;
-      if (postDraft === "none" && !researchEvidence.length) return decision;
+      if (postDraft !== "full" && !researchEvidence.length) return decision;
       if (decision.reply.replace(/```[\s\S]*?```/g, "").length < 1000) return decision;
       const residue = selfCorrections(decision.reply);
       if (!residue.length) return decision;
@@ -3286,6 +3290,10 @@ export class SessionController {
       if (decision.mode === "answer" && !researchEvidence.length && postDraft === "none") {
         await this.emit("post_draft_skipped", { reason: "experiment_post_draft_none", draftSha256: hash(decision.reply) }, false);
         return decision;
+      }
+      if (decision.mode === "answer" && !researchEvidence.length && postDraft === "single") {
+        if (decision.output?.format === "json" || moduleBlocks(decision.reply).length) return decision;
+        return consistencyAudit(decision);
       }
       // The delivered values against the independent check, also when the last
       // answer came while finalizing (no numeric guidance then).
