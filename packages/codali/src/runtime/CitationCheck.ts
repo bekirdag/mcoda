@@ -167,10 +167,8 @@ export function checkCitations(answer: string, evidence: CitationProvenance, pre
       marked += link.replaceWith(opened);
     } else {
       marked += whole;
-      if (!unretrieved.includes(url)) {
-        unretrieved.push(url);
-        if (!answer.startsWith(LINK_NOTE, link.end)) marked += LINK_NOTE;
-      }
+      if (!unretrieved.includes(url)) unretrieved.push(url);
+      if (!answer.startsWith(LINK_NOTE, link.end)) marked += LINK_NOTE;
     }
   }
   marked += answer.slice(cursor);

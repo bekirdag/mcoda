@@ -76,8 +76,10 @@ const angleAddress = (url: string): string => url.replace(/&/g, "&amp;").replace
  * Locate its literal spelling only to keep its existing layout on a repair. */
 function replaceLink(source: string, node: LinkNode, title: string | null | undefined, url: string): string {
   const start = node.position!.start.offset!, end = node.position!.end.offset!;
-  const raw = source.slice(start, end), address = angleAddress(url);
-  if (raw.startsWith("<")) return "<" + address + ">";
+  const raw = source.slice(start, end);
+  // CommonMark URI autolinks take a serialized URL literally, including "&".
+  if (raw.startsWith("<")) return "<" + new URL(url).href + ">";
+  const address = angleAddress(url);
 
   const labelEnd = "children" in node ? (node.children.at(-1)?.position?.end.offset ?? start + 1) - start : 1;
   const close = raw.indexOf("]", labelEnd);

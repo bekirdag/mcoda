@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { fromMarkdown } from "mdast-util-from-markdown";
 import { CitationProvenance, checkCitationDelivery, checkCitations, linkKey } from "../CitationCheck.js";
 
 const minutes = "https://harbour.example/work/board-minutes";
@@ -251,4 +252,35 @@ test("escaped punctuation and character references in displayed prose qualify th
   const text = "See " + raw + ".";
   assert.equal(checkCitations(text, session()).answer, "See " + raw + NOTE + ".");
   assert.equal(checkCitations(text, session(opened(identity))).answer, text);
+});
+
+test("each unopened citation carries its qualification even when a code example repeats the address", () => {
+  const example = "`" + other + "`", first = "[report](" + other + ")", repeated = "[again][r]";
+  const definition = "\n\n[r]: " + other;
+  for (const uses of [[example, first, repeated], [repeated, first, example]]) {
+    const source = uses.join(". ") + "." + definition;
+    const expected = uses.map(use => use + NOTE).join(". ") + "." + definition;
+    const result = checkCitations(source, session());
+    assert.equal(result.answer, expected);
+    assert.deepEqual(result.unretrieved, [other]);
+    assert.equal(checkCitations(expected, session()).answer, expected);
+    assert.equal(checkCitations(expected, session(opened(other))).answer, source);
+  }
+});
+
+test("rendered autolink and inline redirect destinations preserve opaque query keys and values", () => {
+  for (const query of ["?a=1&b=2", "?a=1&amp;b=2", "?token=X%26Y&part=1&part=2", "?token=Q+Z&tail=%2B"]) {
+    const destination = minutes + query;
+    const state = session(opened(destination, quote, {}, other));
+    for (const use of ["<" + other + ">", "[report](<" + other + ">)", "[report](" + other + ")"]) {
+      const checked = checkCitations(use, state);
+      assert.deepEqual(checked.repaired, [{ cited: other, opened: destination }]);
+      const paragraph = fromMarkdown(checked.answer).children[0];
+      assert.ok(paragraph?.type === "paragraph");
+      const link = paragraph.children[0];
+      assert.ok(link?.type === "link");
+      assert.equal(link.url, destination);
+      assert.equal(checkCitations(checked.answer, state).answer, checked.answer);
+    }
+  }
 });
