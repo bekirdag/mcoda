@@ -3480,6 +3480,10 @@ export class SessionController {
       await this.emit("research_draft_delivered", { ...data, coveragePushes, draftSha256: createHash("sha256").update(draft.reply).digest("hex"), postDraftPackets: later.length, postDraftFindings: !!findings }, false);
       return findings ? { ...draft, reply: `${draft.reply.trimEnd()}\n\n${findings}` } : draft;
     };
+    const checkpointOnFailure = async (reason: string, finalizing: boolean): Promise<InteractionDecision | undefined> => {
+      if (!checkpoint) return undefined;
+      return heldDraft ? citationCheck(await heldDelivery({ reason, finalizing })) : deliverCheckpoint(checkpoint, reason);
+    };
     this.turnFallback = async (reason: string) => {
       if (heldDraft) return citationCheck(await heldDelivery({ reason }));
       if (checkpoint) return deliverCheckpoint(checkpoint, reason);
@@ -3793,7 +3797,11 @@ export class SessionController {
       if (!calls.length) {
         if (verificationPending) throw new Error("The code did not pass its supplied checks; an unchecked replacement cannot be marked complete.");
         if (/^\s*<tool_call>[\s\S]*<\/tool_call>\s*$/u.test(response.message.content)) {
-          if (protocolRepairs++ >= 3 || this.turnUsage().modelCalls >= limits.maxModelCalls) throw new Error("The model returned unexecuted tool markup; no printed command was executed. The response and usage were saved.");
+          if (protocolRepairs++ >= 3 || this.turnUsage().modelCalls >= limits.maxModelCalls) {
+            const saved = await checkpointOnFailure("unexecuted_tool_markup", budgeted.finalizing);
+            if (saved) return saved;
+            throw new Error("The model returned unexecuted tool markup; no printed command was executed. The response and usage were saved.");
+          }
           // A printed call usually names a real tool whose schema was not
           // declared. Declaring it lets the same call succeed; nothing printed
           // is ever executed.
@@ -3821,6 +3829,10 @@ export class SessionController {
             ? `Protocol correction: your last message was text, not a native tool call; nothing was executed. These tools are now declared: ${declared.join(", ")}. Call them through the native tool interface.${hybridHint} Preserve the original request and permissions.`
             : `Protocol correction: your last message was text, not a native tool call; nothing was executed. Use the declared native tool interface.${hybridHint} If that text is the requested literal answer, deliver it unchanged through final_answer. Preserve the original request and permissions.` });
           continue;
+        }
+        if (!response.message.content.trim()) {
+          const saved = await checkpointOnFailure("empty_reply", budgeted.finalizing);
+          if (saved) return saved;
         }
         const parsed = parseNativeInteractionDecision(response);
         // Re-typed final code is first run against the session's last tests:
@@ -3850,6 +3862,7 @@ export class SessionController {
       if (budgeted.finalizing && (calls.length !== 1 || !["start_work", "final_answer"].includes(calls[0].name))) {
         if (++finalViolations > 2 || this.turnUsage().modelCalls >= limits.maxModelCalls) {
           if (heldDraft) return citationCheck(await heldDelivery({ reason: "inspection_closed", finalizing: true }));
+          if (checkpoint) return deliverCheckpoint(checkpoint, "inspection_closed");
           const held = await deliverHeldCode("inspection_closed", true, "the model kept calling tools after inspection ended instead of writing it");
           if (held) return held;
           throw new Error("Only final delivery or the execution handoff is available after inspection ends; nothing further was executed.");
@@ -3859,7 +3872,11 @@ export class SessionController {
         messages.push({ role: "user", content: "Inspection has ended; those tool calls were not executed and no tools remain. Write the complete final answer now in plain text from the evidence already collected, and state any missing evidence." });
         continue;
       }
-      if ((attempts += calls.length) > limits.maxToolCalls) throw new Error("Shared tool budget exhausted");
+      if ((attempts += calls.length) > limits.maxToolCalls) {
+        const saved = await checkpointOnFailure("tool_budget_exhausted", budgeted.finalizing);
+        if (saved) return saved;
+        throw new Error("Shared tool budget exhausted");
+      }
       if (adaptive && step === 0) {
         // Detailed tool guidance is deferred until evidence is actually needed.
         // The first native call executes here; there is no second routing call.
@@ -4134,6 +4151,8 @@ export class SessionController {
       }
       convergence.endRound();
     }
+    const saved = await checkpointOnFailure("tool_step_limit", true);
+    if (saved) return saved;
     throw new Error("The answer reached its tool-step limit. Requests and results were saved.");
   }
 

@@ -81,6 +81,49 @@ for (const budget of [3, 14]) test(`thin delivers a cited finding on final gener
   assert.ok(!events.some(e => ["research_draft_saved", "research_evidence_delivered", "interaction_failed"].includes(e.type)));
 });
 
+for (const fault of ["inspection_closed", "tool_step_limit", "unexecuted_tool_markup", "empty_reply", "tool_budget_exhausted"]) {
+  test(`thin keeps its cited answer on ${fault}`, async t => {
+    const url = "https://ferries.example/notice", sentence = "The ferry timetable changed in March 2027.";
+    const state = docdex(t, () => ({ url, content: sentence, evidenceType: "fetched_excerpt" }));
+    const { controller, events } = await fixture(t, { name: "fixture", supportsToolCalls: true, generate: async request => {
+      if (request.messages[0].content.startsWith("Select emergency research findings"))
+        return reply(JSON.stringify({ findings: [{ page: 0, item: 0, quote: sentence }], unresolved: ["the date it took effect"] }));
+      if (!state.searches) return search("web", "ferry timetable change");
+      if (fault === "empty_reply") return reply("");
+      if (fault === "unexecuted_tool_markup") return reply("<tool_call>printed only</tool_call>");
+      const calls = fault === "tool_budget_exhausted" ? 16 : 1;
+      return { ...reply(""), toolCalls: Array.from({ length: calls }, (_, i) => search(`unused${i}`, "ferry timetable details").toolCalls[0]) };
+    } }, configWith({ researchMidRunDraft: false }, {
+      maxInspectionSteps: fault === "tool_budget_exhausted" ? 6 : 2,
+      maxModelCalls: fault === "inspection_closed" || fault === "unexecuted_tool_markup" ? 3 : 14,
+    }));
+    const answer = (await controller.interact(ferryPrompt)).content;
+    assert.ok(answer.includes(`“${sentence}” (${url})`));
+    assert.match(answer, /Unresolved when research stopped:[\s\S]*the date it took effect/);
+    assert.equal(events.find(e => e.type === "research_checkpoint_delivered")?.data.reason, fault);
+    assert.equal(state.searches, 1);
+  });
+}
+
+test("thin delivers the saved finding if a later search consumes the turn deadline", async t => {
+  const url = "https://ferries.example/summer", sentence = "The ferry timetable changed in March 2027.";
+  let searches = 0;
+  t.mock.method(DocdexClient.prototype, "initialize", async () => ({ repoId: "fixture" }));
+  t.mock.method(DocdexClient.prototype, "waitForIndex", async () => ({ num_docs: 1 }));
+  t.mock.method(DocdexClient.prototype, "webResearch", async (_query: string, options: { signal?: AbortSignal }) => {
+    if (++searches === 1) return { pages: [{ url, content: sentence, evidenceType: "fetched_excerpt" }] };
+    return new Promise((_resolve, reject) => options.signal?.addEventListener("abort", () => reject(new Error("search stopped")), { once: true }));
+  });
+  const { controller, events } = await fixture(t, { name: "fixture", supportsToolCalls: true, generate: async request => {
+    if (request.messages[0].content.startsWith("Select emergency research findings"))
+      return reply(JSON.stringify({ findings: [{ page: 0, item: 0, quote: sentence }], unresolved: ["the date it took effect"] }));
+    return search(`web${searches}`, searches ? "ferry exact effective day" : "ferry timetable");
+  } }, configWith({ researchMidRunDraft: false }, { timeoutMs: 30000 }));
+  const answer = (await controller.interact(ferryPrompt)).content;
+  assert.ok(answer.includes(`“${sentence}” (${url})`));
+  assert.equal(events.find(e => e.type === "research_checkpoint_delivered")?.data.reason, "turn_time_limit");
+});
+
 test("thin declines invented quotes and snippets with their qualifying words removed", async t => {
   const state = docdex(t, () => ({ url: "https://ferries.example/notice", content: "The ferry will start in March only if the council approves the funding.", evidenceType: "fetched_excerpt" }));
   const { controller, events } = await fixture(t, { name: "fixture", supportsToolCalls: true, generate: async request => {
