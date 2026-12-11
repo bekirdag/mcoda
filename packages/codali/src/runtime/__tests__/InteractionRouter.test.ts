@@ -2521,7 +2521,7 @@ test("a research draft that names open points goes back to research while time r
   assert.equal(pushes.length, 1); assert.equal(pushes[0].data.openPoints, 1);
 });
 
-test("requested items a draft silently leaves out go back to research, and the answer names any still missing", async t => {
+test("requested items a draft silently leaves out go back to research, and nothing is appended to the answer", async t => {
   const config = structuredClone(base);
   config.interaction = { strategy: "adaptive", maxModelCalls: 14, maxTotalTokens: 200000, timeoutMs: 1_800_000 };
   t.mock.method(DocdexClient.prototype, "initialize", async () => ({ repoId: "fixture" }));
@@ -2560,10 +2560,10 @@ test("requested items a draft silently leaves out go back to research, and the a
   assert.equal(pushes.length, 2);
   assert.equal(pushes[0].data.openPoints, 0); assert.equal(pushes[0].data.itemsOpen, 2); assert.equal(pushes[1].data.itemsOpen, 1);
   assert.match(answer.content, /dismissed on 2 September 2026/);
-  // The one item no search matched gets an honest line instead of silence.
-  assert.match(answer.content, /Requested points this answer does not settle:\n- The date the seagrass monitoring report is due: not answered; the research in this session did not settle it\.$/);
-  // Other items were searched in this session, so the note does not claim this one was never researched.
-  assert.doesNotMatch(answer.content, /appealed: not answered|issued the dredging permit: not answered/);
+  // Nothing is appended to the answer: it ends with the model's own last line,
+  // and the item the research did not settle is recorded for diagnosis only.
+  assert.equal(answer.content.trimEnd(), second.trimEnd());
+  assert.doesNotMatch(answer.content, /Requested points this answer does not settle|not answered;/);
   const coverage = events.find(event => event.type === "research_item_coverage")!;
   assert.deepEqual([coverage.data.items, coverage.data.answered, coverage.data.absent], [4, 3, 1]);
 });

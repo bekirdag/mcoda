@@ -508,17 +508,6 @@ const wordingDiverges = (answer: string, request: string, items: RequestedItem[]
   return words >= 40 && union.size > 0 && [...union].filter(term => said.has(term)).length / union.size < 0.15;
 };
 
-/** The word limit a request sets for its answer ("under 300 words", "no more
- * than 150 words", "a 200-word summary"), if any. */
-export function answerWordLimit(request: string): number | undefined {
-  const limits = [
-    ...request.matchAll(/\b(?:under|below|within|at most|no more than|not more than|maximum(?: of)?|max\.?|up to|fewer than|less than|not exceeding|not to exceed)\s+(\d{1,5})\s+words?\b/giu),
-    ...request.matchAll(/\b(\d{1,5})\s+words?\s+(?:or (?:fewer|less)|max(?:imum)?|at most)\b/giu),
-    ...request.matchAll(/\b(\d{1,5})[- ]word\s+(?:limit|maximum|cap|answer|reply|response|summary|overview|note|brief)\b/giu),
-  ].map(match => Number(match[1])).filter(value => value > 0);
-  return limits.length ? Math.min(...limits) : undefined;
-}
-
 /** Each requested item's state. Without an answer: whether anything was
  * searched or opened for it. With one: whether the answer addresses it, and
  * whether what it says rests on a page read in this session (a page it cites,
@@ -594,24 +583,4 @@ export function ledgerGuidance(entries: ItemEntry[], unread: string[] = [], maxC
   let text = `${entries.length} items requested, ${entries.length - open.length} settled.\n${parts.join("\n")}`;
   if (text.length > maxChars) text = `${text.slice(0, maxChars - 2).replace(/\n[^\n]*$/u, "")}\n…`;
   return text;
-}
-
-/** For the reader: the requested items the delivered answer does not cover,
- * and requested statuses or dates it states without a page read in this
- * session. A short honest line per item beats silence on it. */
-export function coverageNote(entries: ItemEntry[], options: { answer?: string; request?: string; attempts?: number } = {}): string | undefined {
-  const absent = entries.filter(entry => entry.state === "absent");
-  const unconfirmed = entries.filter(entry => entry.state === "unsupported" && entry.item.timed);
-  if (!absent.length && !unconfirmed.length) return undefined;
-  // "Not researched" only when the session made no search or page open at all:
-  // an item's own attempts are found by its words, which a search may not share.
-  const unmatched = options.attempts ? "the research in this session did not settle it" : "it was not researched in the time available";
-  const note = ["Requested points this answer does not settle:",
-    ...absent.map(entry => `- ${entry.item.text}: not answered; ${entry.attempts.length ? `the sources found for it (checked: ${entry.attempts.join("; ")}) did not settle it` : unmatched}.`),
-    ...unconfirmed.map(entry => `- ${entry.item.text}: the status or date given above was not read on a source page in this investigation; treat it as unverified.`)].join("\n");
-  // The request's own length limit outranks the note: one that would take the answer past it is left out.
-  const limit = options.request === undefined ? undefined : answerWordLimit(options.request);
-  const words = (text: string) => text.split(/\s+/u).filter(Boolean).length;
-  if (limit !== undefined && words(options.answer ?? "") + words(note) > limit) return undefined;
-  return note;
 }

@@ -223,7 +223,7 @@ Keep it under 600 words and cite primary sources.`);
 });
 
 test("each requested item is answered, unsupported, admitted or absent, judged against the pages read", async () => {
-  const { requestedItems, researchLedger, coverageNote, unreadCitations, ledgerGuidance } = await import("../ResearchEvidence.js");
+  const { requestedItems, researchLedger, unreadCitations, ledgerGuidance } = await import("../ResearchEvidence.js");
   const request = `Research the mountain railway concession:
 1. The date the ministry renewed the concession.
 2. The operator's name.
@@ -249,10 +249,6 @@ test("each requested item is answered, unsupported, admitted or absent, judged a
   // The extension link was only listed by a search, never opened.
   const seen = new Set(["planning.example/summit-extension", "ministry.example/decisions/2026-14"]);
   assert.deepEqual(unreadCitations(draft, seen, new Set(["ministry.example/decisions/2026-14"])), ["https://planning.example/summit-extension"]);
-  const note = coverageNote(ledger)!;
-  assert.match(note, /The next fare review date: not answered; the sources found for it \(checked: "mountain railway fare review"\) did not settle it/);
-  assert.match(note, /Whether the summit extension has been approved: the status or date given above was not read on a source page/);
-  assert.doesNotMatch(note, /operator|passenger/i);
   const guidance = ledgerGuidance(ledger, ["https://planning.example/summit-extension"])!;
   assert.match(guidance, /^5 items requested, 3 settled\./);
   assert.ok(guidance.indexOf("The next fare review date") < guidance.indexOf("summit extension"));
@@ -263,12 +259,10 @@ test("each requested item is answered, unsupported, admitted or absent, judged a
   // Before any answer: what was searched for, and what not.
   const before = researchLedger(items, { packets, attempts: [{ query: "railway concession renewal ministry" }, { url: "https://stats.example/rail/passenger-count-2025" }], request });
   assert.deepEqual(before.map(entry => entry.state), ["researched", "unresearched", "unresearched", "researched", "unresearched"]);
-  // Settled items leave nothing to note.
-  assert.equal(coverageNote(ledger.filter(entry => entry.state === "answered")), undefined);
 });
 
 test("instructions about the answer are not items, and an answer in another language is not read as leaving items out", async () => {
-  const { requestedItems, researchLedger, coverageNote, ledgerGuidance } = await import("../ResearchEvidence.js");
+  const { requestedItems, researchLedger, ledgerGuidance } = await import("../ResearchEvidence.js");
   // Fresh variant: an observatory refurbishment, answered in German as asked.
   const request = `Research the Lindqvist observatory refurbishment:
 - the date the county council approved the refurbishment
@@ -289,28 +283,18 @@ test("instructions about the answer are not items, and an answer in another lang
   const attempts = [{ query: "Lindqvist observatory refurbishment council approval" }, { url: "https://county.example/observatory/decision-88" }];
   const ledger = researchLedger(items, { answer, packets, attempts, request });
   assert.equal(ledger.filter(entry => entry.state === "absent").length, 0);
-  assert.equal(coverageNote(ledger, { answer, request, attempts: attempts.length }), undefined);
   assert.equal(ledgerGuidance(ledger), undefined);
 });
 
-test("the coverage note never says an item was not researched when the session searched, and keeps a stated length limit", async () => {
-  const { requestedItems, researchLedger, coverageNote } = await import("../ResearchEvidence.js");
+test("an item the answer leaves out is recorded as absent, with what was tried for it", async () => {
+  const { requestedItems, researchLedger } = await import("../ResearchEvidence.js");
   // Fresh variant: a footbridge, one item left out of an English answer.
   const request = "For the Varrow footbridge, give the opening date, the main contractor, the span length and whether the toll was abolished.";
   const items = requestedItems(request);
   assert.equal(items.length, 4);
   const packets = [{ source: "https://varrow.example/bridge", tool: "browser_open", passage: "The Varrow footbridge opened on 2 June 2025. Main contractor: Pellam Civil. Span 182 m." }];
   const answer = "The Varrow footbridge opened on 2 June 2025 (https://varrow.example/bridge). The main contractor was Pellam Civil. Its span length is 182 m.";
-  const attempts = [{ query: "Varrow footbridge opening" }];
-  const ledger = researchLedger(items, { answer, packets, attempts, request });
+  const ledger = researchLedger(items, { answer, packets, attempts: [{ query: "Varrow footbridge opening" }], request });
   assert.equal(ledger[3].state, "absent");
   assert.deepEqual(ledger[3].attempts, []);
-  const note = coverageNote(ledger, { answer, request, attempts: attempts.length })!;
-  assert.match(note, /whether the toll was abolished: not answered/);
-  assert.doesNotMatch(note, /not researched/);
-  // Nothing at all was searched: then it may say so.
-  assert.match(coverageNote(ledger, { answer, request, attempts: 0 })!, /not researched in the time available/);
-  // A note that would take the answer past the request's word limit is left out.
-  assert.equal(coverageNote(ledger, { answer, request: `${request} Keep it under 40 words.`, attempts: 1 }), undefined);
-  assert.ok(coverageNote(ledger, { answer, request: `${request} Keep it under 120 words.`, attempts: 1 }));
 });

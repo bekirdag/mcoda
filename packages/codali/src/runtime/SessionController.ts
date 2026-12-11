@@ -10,7 +10,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { answerTestBundle, finalCodeRerun, unmatchedExecutedCode, type ExecutedAnswerCode, type TestRun } from "./AnswerVerification.js";
 import { betterHeld, definesCode, draftBeforeFailedCheck, firstDifference, heldCodeAnswer, languageOfPath, moduleBlocks, programRerun, requestAsksForCode, testRunNote, testRunSources, type ExecutedProgram, type HeldCode, type TestRunCounts } from "./CodeDeliverable.js";
 import { evidenceOutsideTranscript, evidenceReport, openResearchPoints, postDraftFindings, researchPacket, sameSearch, selectResearchEvidence, type ResearchPacket } from "./ResearchEvidence.js";
-import { coverageNote, ledgerGuidance, openItems, readPageKeys, requestedItems, researchLedger, unreadCitations, type ResearchAttempt } from "./ResearchEvidence.js";
+import { ledgerGuidance, openItems, readPageKeys, requestedItems, researchLedger, unreadCitations, type ResearchAttempt } from "./ResearchEvidence.js";
 import { retainRootCoverage } from "./PlanCoverage.js";
 import { SessionStore } from "../session/SessionStore.js";
 import { atomicWriteJson, withStateLock } from "../session/AtomicState.js";
@@ -3168,15 +3168,15 @@ export class SessionController {
     const citationCheck = async (decision: InteractionDecision): Promise<InteractionDecision> => {
       const result = markUnretrievedLinks(decision.reply, retrievedLinks);
       await this.emit("citation_check", { links: linksIn(decision.reply).length, unretrieved: result.unretrieved.length }, false);
-      let reply = result.unretrieved.length ? result.answer : decision.reply;
-      // Every requested item gets a line: one the answer does not cover, or a
-      // requested status or date it states without a page read in this
-      // session, is named for the reader instead of being left out silently.
+      const reply = result.unretrieved.length ? result.answer : decision.reply;
+      // The item ledger is recorded for diagnosis only. A list of "points this
+      // answer does not settle" was once appended from it; it contradicted the
+      // answer body or named fragments of the instructions (cycles 9-10: 0 of
+      // 18 bullets were a real open point), so the answer's own words stand.
       if (requested.length && researchEvidence.length && decision.output?.format !== "json" && !/^\s*[{[]/.test(reply)) {
-        const ledger = ledgerFor(decision.reply), note = coverageNote(ledger, { answer: reply, request: prompt, attempts: researchAttempts.length + readKeys.size });
+        const ledger = ledgerFor(decision.reply);
         const count = (state: string) => ledger.filter(entry => entry.state === state).length;
-        await this.emit("research_item_coverage", { items: ledger.length, answered: count("answered"), unsupported: count("unsupported"), admitted: count("admitted"), absent: count("absent"), noted: !!note }, false);
-        if (note) reply = `${reply.trimEnd()}\n\n${note}`;
+        await this.emit("research_item_coverage", { items: ledger.length, answered: count("answered"), unsupported: count("unsupported"), admitted: count("admitted"), absent: count("absent") }, false);
       }
       return reply === decision.reply ? decision : { ...decision, reply };
     };
