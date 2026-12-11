@@ -258,7 +258,7 @@ test("claim-scoped protection and unsupported edits are decided by passage", () 
 
 test("single-round review withholds faulty draft receipts and uncertain named lookups", async t => {
   const text = draft + "\nLatency is 80 ms. Cost is 99 credits. The queue takes 700 s. Capacity is 96 tiles.";
-  const solution = { inputs: [{ name: "delay", value: 80, unit: "ms", quote: "80 ms" }],
+  const solution = { readbacks: ["Capacity is 96 tiles."], inputs: [{ name: "delay", value: 80, unit: "ms", quote: "80 ms" }],
     quantities: [
       { name: "latency", meaning: "buffer latency", expression: "delay * 2", unit: "ms" },
       { name: "another", meaning: "another duration", expression: "delay * 3", unit: "ms" },
@@ -279,13 +279,13 @@ test("single-round review withholds faulty draft receipts and uncertain named lo
     if (system.includes("Internal consistency audit")) {
       audited = true;
       const packet = JSON.parse(request.messages[1].content);
-      assert.deepEqual(packet.verifiedFigures.map((figure: { stated: number }) => figure.stated), [96]);
+      assert.equal(packet.verifiedFigures, undefined);
       for (const key of ["targetChecks", "independentChecks", "unstatedQuantities", "figureChecks"]) assert.equal(packet[key], undefined);
       return reply(edits());
     }
     return reply(text);
   } }, configWith({ postDraft: "single" }));
-  assert.equal((await controller.interact(prompt + " Allow 80 ms. Use 12 tiles in each of 8 rows.")).content, text);
+  assert.equal((await controller.interact(prompt + " Allow 80 ms. Use 12 tiles in each of 8 rows. Capacity is 96 tiles.")).content, text);
   assert.ok(audited);
   const comparison = events.find(event => event.type === "independent_check")!;
   assert.deepEqual([comparison.data.compared, comparison.data.uncheckedQuantities], [0, 3]);
@@ -537,6 +537,7 @@ test("design arm selection survives source evidence, qualitative prose, code exa
     } }, cfg, true);
     assert.equal((await controller.interact(question + (format === "json" ? " Return JSON only." : ""))).content, mode === "single" ? initial.replace(old, next) : initial, format + mode);
     assert.equal(searches - before, 1);
+    assert.ok(events.some(event => event.type === "research_evidence"));
     assert.deepEqual([solves, checks, audits], mode === "single" ? [1, 2, 1] : [0, 0, 0]);
     assert.deepEqual(types(events, /^research_answer_audit|^self_correction_fix/), []);
   }
@@ -550,4 +551,11 @@ test("an unavailable or empty independent solve retains the draft before any edi
     assert.deepEqual([script.seen.solves, script.seen.checks, script.seen.audits], [1, 0, 0]);
     assert.equal(events.find(e => e.type === "consistency_answer_audit_skipped")?.data.reason, "missing_independent_solve");
   }
+});
+
+test("a computed field cannot override a contrary named stipulation", async t => {
+  const script = scripted([draftCheck, cleanCheck], [bothIntervals]);
+  const { controller, events } = await fixture(t, script.provider, configWith({ postDraft: "single" }));
+  assert.equal((await controller.interact(prompt + " Upload interval is 900 seconds.")).content, draft);
+  assert.equal(events.find(e => e.type === "consistency_answer_audit_rejected")?.data.reason, "request_disagrees");
 });

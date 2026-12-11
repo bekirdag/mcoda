@@ -194,7 +194,7 @@ const scripted = (solveReply: string, checkReplies: string[], audit: (packet: Re
   } };
   return { provider, solves, checks, audits };
 };
-const run = async (t: test.TestContext, provider: Provider, postDraft?: "single") => {
+const run = async (t: test.TestContext, provider: Provider, postDraft?: "single", prompt = libraryPrompt) => {
   const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "codali-solve-")));
   const storage = await fs.mkdtemp(path.join(os.tmpdir(), "codali-solve-state-"));
   t.after(async () => { await fs.rm(root, { recursive: true, force: true }); await fs.rm(storage, { recursive: true, force: true }); });
@@ -202,7 +202,7 @@ const run = async (t: test.TestContext, provider: Provider, postDraft?: "single"
   if (postDraft) chosen.interaction = { ...chosen.interaction!, experiments: { postDraft } };
   const events: SessionEvent[] = [], resolved = { config: chosen, hash: orchestrationHash(chosen), source: "test" };
   const controller = new SessionController({ workspaceRoot: root, storageRoot: storage, resolved, provider, docdex: false, userInstructionsPath: false, onEvent: event => events.push(event) });
-  return { content: (await controller.interact(libraryPrompt)).content, events };
+  return { content: (await controller.interact(prompt)).content, events };
 };
 
 test("a draft built on a wrong model is corrected: the blind solve disputes its confirmed figures, which the audit may then change", async t => {
@@ -312,8 +312,10 @@ test("a figure check that returns no lookup is recorded, and in a single round i
   // The check reply has figures but no "quantities" entry: nothing was compared with the solve.
   const noLookup = JSON.stringify({ figures: draftFigures, targets: [], conflicts: [] });
   for (const mode of [undefined, "single"] as const) {
-    const script = scripted(librarySolve, [noLookup], () => JSON.stringify({ edits: [] }));
-    const { content, events } = await run(t, script.provider, mode);
+    const labeled = JSON.stringify({ inputs: [{ name: "shelf_count", value: 14, quote: "Shelf count is 14." }],
+      quantities: [{ name: "two_rows", expression: "shelf_count + shelf_count" }] });
+    const script = scripted(mode ? labeled : librarySolve, [noLookup], () => JSON.stringify({ edits: [] }));
+    const { content, events } = await run(t, script.provider, mode, mode ? libraryPrompt + " Shelf count is 14." : libraryPrompt);
     assert.equal(content, libraryDraft);
     const check = events.find(event => event.type === "independent_check")!;
     assert.deepEqual([check.data.lookupMissing, check.data.compared], [true, 0]);

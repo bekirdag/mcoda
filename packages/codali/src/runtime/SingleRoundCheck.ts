@@ -117,6 +117,7 @@ function stipulated(original: string, revised: string, edit: AnswerEdit, request
   if (!old || !next || !statements(request).includes(basis)) return false;
   const source = readback(basis), from = readback(old), to = readback(next);
   if (!source || !to || source.key !== to.key || source.value !== to.value) return false;
+  if (statements(request).map(readback).some(other => other?.key === source.key && other.value !== source.value)) return false;
   return !!from && !!to && from.key === to.key && old.replace(edit.find, edit.replace) === next;
 }
 
@@ -153,18 +154,50 @@ function formula(expression: string, resolve: (name: string) => string | undefin
   return pos === tokens.length ? tree : undefined;
 }
 
-type Receipt = FigureResult & { operands: string[] };
-
-/** Each leaf in a candidate formula names either an identified input of the
- * independent solve, or another checked result. Magnitudes are never identities. */
-function namedReceipts(solve: IndependentSolve, request: string, revised: string, raw: unknown[], fresh: AnswerCheck): Set<string> {
+function groundedInputs(solve: IndependentSolve, request: string) {
   const fields = statements(request).map(readback).filter((f): f is Readback => !!f);
-  const inputs = new Map(solve.inputs.flatMap(input => {
+  return new Map(solve.inputs.flatMap(input => {
     const matches = fields.filter(field => field.key === identity(input.name));
     const field = matches[0], value = field && scalar(field);
     return matches.length === 1 && !input.assumed && field.text === input.quote && value && value.value === input.value && value.unit === (input.unit ?? "")
       ? [[input.name, input] as const] : [];
   }));
+}
+
+export function groundedSolve(solve: IndependentSolve, request: string, raw: string): DesignSolve | undefined {
+  const inputs = groundedInputs(solve, request);
+  const known = new Set(inputs.keys()), valid = new Set<SolvedQuantity>();
+  for (let size = -1; size !== known.size;) {
+    size = known.size;
+    for (const q of solve.quantities) {
+      if (known.has(q.name) || q.value === undefined || q.countsDisagree || q.alternative !== undefined) continue;
+      // A different field's value, even multiplied by one, is not a derivation.
+      const copied = q.uses.some(ref => {
+        const input = inputs.get(ref);
+        return input && (input.unit ?? "") === (q.unit ?? "") && equalValue(input.value, q.value!);
+      });
+      if (!copied && formula(q.expression, ref => known.has(ref) ? ref : undefined)) {
+        known.add(q.name);
+        valid.add(q);
+      }
+    }
+  }
+  const readbacks = checkedReadbacks(raw, request);
+  if (!valid.size && !readbacks.length) return undefined;
+  return { inputs: [...inputs.values()], quantities: [...valid], readbacks, requestedQuantities: solve.quantities.length };
+}
+
+export function verifiedClaims(solve: IndependentSolve, request: string, draft: string, raw: string, check: AnswerCheck): Set<string> {
+  const figures = parsedObject(raw)?.figures;
+  return Array.isArray(figures) ? namedReceipts(solve, request, draft, figures, check) : new Set();
+}
+
+type Receipt = FigureResult & { operands: string[] };
+
+/** Each leaf in a candidate formula names either an identified input of the
+ * independent solve, or another checked result. Magnitudes are never identities. */
+function namedReceipts(solve: IndependentSolve, request: string, revised: string, raw: unknown[], fresh: AnswerCheck): Set<string> {
+  const inputs = groundedInputs(solve, request);
   const quantities = new Map(solve.quantities.flatMap(q => q.value !== undefined && !q.countsDisagree && q.alternative === undefined ? [[q.name, q] as const] : []));
   const receipts = fresh.figures.flatMap((f, index) => {
     const field = readback(f.claim), value = field && scalar(field);
@@ -229,7 +262,7 @@ function namedReceipts(solve: IndependentSolve, request: string, revised: string
 }
 const equalValue = (a: number, b: number): boolean => Math.abs(a - b) <= 1e-9 * Math.max(1, Math.abs(a), Math.abs(b));
 
-export type DesignSolve = IndependentSolve & { readbacks?: string[] };
+export type DesignSolve = IndependentSolve & { readbacks?: string[]; requestedQuantities?: number };
 export function checkedReadbacks(raw: string, text: string): string[] {
   const claims = parsedObject(raw)?.readbacks;
   if (!Array.isArray(claims)) return [];
@@ -285,6 +318,7 @@ function staleOccurrence(from: Readback, to: Readback, text: string): boolean {
 export function singleRevisionDefect(raw: string, fresh: AnswerCheck, request: string, original: string, revised: string,
   edits: AnswerEdit[], required: string[], solve?: DesignSolve, previous?: AnswerCheck): string | undefined {
   const data = parsedObject(raw);
+  if (original.trim().startsWith("{") && !scopedFields(original, revised, edits)) return "invalid_structured_edit";
   if (!data || !Array.isArray(data.figures) || !Array.isArray(data.conflicts) || !Array.isArray(data.editChecks)
     || data.editChecks.length !== edits.length) return "incomplete_edit_check";
   // Malformed or unanchored conflicts cannot be parsed away to clear a candidate.
@@ -304,6 +338,7 @@ export function singleRevisionDefect(raw: string, fresh: AnswerCheck, request: s
       || edits.some(change => change.find.includes(row.basis) || change.replace.includes(row.basis)))) return "unanchored_basis";
     const pair = editedFields(original, revised, [edit])[0];
     if (!pair) return "unsupported_changed_claim";
+    if (statements(request).map(readback).some(source => source?.key === pair.to.key && source.value !== pair.to.value)) return "request_disagrees";
     if (staleOccurrence(pair.from, pair.to, revised)) return "unresolved_occurrence";
     if (previous?.conflicts.some(c => [c.first, c.second].every(side => revised.includes(side)) &&
       [c.first, c.second].some(side => identity(side).includes(pair.to.key)))) return "unresolved_conflict";
