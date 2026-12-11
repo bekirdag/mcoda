@@ -610,6 +610,16 @@ test("a scoped recheck must resolve each surviving prose occurrence against its 
     ["The cold archive keeps logs for 900 seconds.", "omit", false],
     ["The cold archive keeps logs for 900 seconds.", "The cold archive", true],
     ["The cold archive keeps logs for 900 seconds.", "a different archive", false],
+    ["It still recurs every 900 seconds.", "It", false],
+    ["It is 900 seconds.", "It", false],
+    ["It still recurs every 15 minutes.", "It", false],
+    ["The archive interval reports an upload every 900 seconds.", "The archive interval", false],
+    ["The archive interval keeps backups 900 seconds apart.", "The archive interval", true],
+    ["The archive interval keeps backups 900 seconds apart.", "", false],
+    ["The archive interval keeps backups 900 seconds apart.", "The archive", false],
+    ["The archive interval keeps uploads 900 seconds apart.", "The archive interval", false],
+    ["The other interval keeps backups 900 seconds apart.", "The other interval", false],
+    ["The interval keeps backups 900 seconds apart.", "The interval", false],
   ] as const) {
     const original = draft.replace("Upload interval = 900 seconds.", passage);
     let scoped = 0;
@@ -625,6 +635,37 @@ test("a scoped recheck must resolve each surviving prose occurrence against its 
     } }, configWith({ postDraft: "single" }));
     assert.equal((await controller.interact(prompt)).content, accepted ? original.replace("Upload interval is 900 seconds", intervals[0]) : original);
     assert.equal(scoped, 1);
+  }
+});
+
+test("each numeric token in a compound sentence needs its own grounded subject", async t => {
+  const left = "The cold archive keeps logs for 900 seconds";
+  const right = "the archive interval keeps backups 900 seconds apart";
+  const partial = edits(["Upload interval is 900 seconds", intervals[0]]);
+  const base = JSON.parse(cleanCheck);
+  for (const variant of ["both", "first only", "duplicate offset", "swapped subjects", "same owner", "one predicate"] as const) {
+    const last = variant === "same owner" ? "the upload interval keeps events 900 seconds apart" : right;
+    const sentence = variant === "one predicate" ? left + " and backups for 900 seconds." : left + "; " + last + ".";
+    const original = draft.replace("Upload interval = 900 seconds.", sentence);
+    const script = scripted([draftCheck], [partial], original);
+    let checked = 0;
+    const { controller, events } = await fixture(t, { ...script.provider, generate: async request => {
+      if (!request.messages[0].content.startsWith("Check the draft's arithmetic and consistency after a scoped edit")) return script.provider.generate(request);
+      checked++;
+      const rows = JSON.parse(request.messages[1].content).occurrences;
+      assert.deepEqual(rows.map((row: { offset: number; token: string; passage: string }) => [row.offset, row.token, row.passage]), [
+        [sentence.indexOf("900"), "900", sentence], [sentence.lastIndexOf("900"), "900", sentence],
+      ]);
+      const subjects = ["The cold archive", variant === "same owner" ? "the upload interval" : "the archive interval"];
+      if (variant === "swapped subjects") subjects.reverse();
+      const checks = rows.map((row: object, i: number) => ({ ...row, relation: "different", subject: subjects[i] }));
+      if (variant === "first only") checks.pop();
+      if (variant === "duplicate offset") checks[1].offset = checks[0].offset;
+      return reply(JSON.stringify({ ...base, figures: base.figures.slice(0, 1), editChecks: base.editChecks.slice(0, 1), occurrenceChecks: checks }));
+    } }, configWith({ postDraft: "single" }));
+    assert.equal((await controller.interact(prompt)).content, variant === "both" ? original.replace("Upload interval is 900 seconds", intervals[0]) : original, variant);
+    assert.equal(checked, 1);
+    if (variant !== "both") assert.ok(events.some(e => e.type === "consistency_answer_audit_rejected" && e.data.reason === "unresolved_occurrence"));
   }
 });
 

@@ -62,7 +62,7 @@ export function singleRoundLookup(solve: IndependentSolve, found: DraftQuantity[
 export const SINGLE_SOLVE_NOTE = `
 Use names that match the request's explicit field labels ("Pass time" is pass_time). Quote each complete input declaration, including its subject and unit. For textual stipulations return a readbacks list of complete, verbatim request statements assigning a named field. For calculations give formulas over named inputs or other named quantities.`;
 export const SINGLE_RECHECK_PROMPT = `Check the draft's arithmetic and consistency after a scoped edit. Return only JSON. For each calculation give claim (exact quote), expression (arithmetic with physical or counted units in square brackets on its inputs), stated (the value written in the passage), and unit (the result unit copied from the passage). For each calculated result copy its complete labeled assertion as claim. Add operands, the ordered list of independent input or quantity names for the numeric literals in expression. Expanded or chained formulas may be used; recheck every intermediate quantity you use. For each derived field and each intermediate it uses, add a methods entry with its name and statement, a complete governing relationship quoted verbatim from the request or from an unchanged draft fact also stated in a retrieved passage. The statement must bind the result, the operands and the operator (for example "Travel time equals distance divided by speed." or "For total delay, setup and transfer run in sequence; the duration ends when both finish."). Quoting just the numerical input values is insufficient. Use that governing statement as the edit's basis. For each conflict give first and second (exact statements) and why.
-Recheck only these edits, their dependencies (including conclusions and repeated mentions), and any conflicting occurrences. Each numbered edit needs one editChecks entry. Copy its complete replacement into passage. Set supported true only if EVERY changed assertion follows from the request or unchanged facts and the rest of the answer still agrees. Give basis as an exact supporting quote from the request or the original unchanged text, and explain the inference briefly in reason. Preserve the wording of calculations when substituting corrected numbers. Use a directly quoted basis for changes to other assertions. List exact quotes of dependent or repeated claims elsewhere in dependents, or [] if none. Recompute each changed number and each dependent calculation in figures, with the exact passage as claim and units on the operands. For a stipulated value, quote the stipulation in basis. Include each still-present possibleDependentClaims passage in figures even if its value stayed the same. Return conflicts relevant to the edits only, including ones between two unchanged passages that now conflict. Return valid JSON with figures, conflicts and editChecks. Example entry shape: {"edit":0,"passage":"...","supported":true,"basis":"...","reason":"...","dependents":[]}. For each supplied occurrence copy its edit, position, quantity and entire passage into occurrenceChecks. Return relation "same", "different" or "unknown"; for "different" give subject, the exact leading noun phrase of its assertion, excluding a heading. Silent or ambiguous occurrences leave the draft in place. If support or coverage is uncertain, mark the edit unsupported.`;
+Recheck only these edits, their dependencies (including conclusions and repeated mentions), and any conflicting occurrences. Each numbered edit needs one editChecks entry. Copy its complete replacement into passage. Set supported true only if EVERY changed assertion follows from the request or unchanged facts and the rest of the answer still agrees. Give basis as an exact supporting quote from the request or the original unchanged text, and explain the inference briefly in reason. Preserve the wording of calculations when substituting corrected numbers. Use a directly quoted basis for changes to other assertions. List exact quotes of dependent or repeated claims elsewhere in dependents, or [] if none. Recompute each changed number and each dependent calculation in figures, with the exact passage as claim and units on the operands. For a stipulated value, quote the stipulation in basis. Include each still-present possibleDependentClaims passage in figures even if its value stayed the same. Return conflicts relevant to the edits only, including ones between two unchanged passages that now conflict. Return valid JSON with figures, conflicts and editChecks. Example entry shape: {"edit":0,"passage":"...","supported":true,"basis":"...","reason":"...","dependents":[]}. For each supplied occurrence copy its edit, statement position, offset, token, quantity and entire passage into occurrenceChecks (use the field names provided). Each offset identifies one numeric token in that passage. Return relation "same", "different" or "unknown"; for "different" quote as subject the whole named subject of the clause governing that exact token. Silent or ambiguous occurrences leave the draft in place. If support or coverage is uncertain, mark the edit unsupported.`;
 
 
 function parsedObject(raw: string): Record<string, unknown> | undefined {
@@ -381,48 +381,81 @@ export function possibleDependents(original: string, revised: string, edits: Ans
   return statements(revised).filter(s => downstream.has(readback(s)?.key ?? ""));
 }
 
-interface Occurrence { edit: number; position: number; quantity: string; passage: string }
+interface Occurrence { edit: number; position: number; offset: number; token: string; quantity: string; passage: string }
 
-/** Unlabelled statements (including prose introduced by a section label) need
- * a subject-specific readback. A scalar declaration already names its owner. */
+const labelWords = (label: string): string[] => identity(label).split(" ").filter(word => word && !/^(?:the|an?)$/u.test(word)).map(word => word.replace(/s$/u, ""));
+// Referents and relative qualifiers cannot identify an independent entity.
+// The controlled prose form requires a definite, explicit subject and object.
+const referential = /\b(?:i|me|my|we|us|our|you|your|he|him|his|she|her|it|its|they|their|them|this|that|these|those|one|ones|other|same|former|latter|previous|next|original|current|old|new|above|below|each|either|neither|both)\b/iu;
+
+function distinctOwner(subject: string, quantity: string, object = ""): boolean {
+  if (referential.test(subject) || referential.test(object)) return false;
+  const owner = labelWords(subject), affected = labelWords(quantity);
+  // Shared quantity heads ("archive interval", "upload interval") are
+  // comparable only if both still name distinct owners after removing the head.
+  if (owner.at(-1) === affected.at(-1)) { owner.pop(); affected.pop(); }
+  const participants = [...owner, ...labelWords(object)];
+  return owner.length > 0 && affected.length > 0 && !participants.some(word => affected.includes(word));
+}
+
+function sameRemovedScalar(passage: string, match: RegExpMatchArray, old: { value: number; unit: string }): boolean {
+  const value = Number(match[0].replace(/,/gu, ""));
+  const unit = /^\s*([\p{L}%]+(?:(?:\s*\/\s*|\s+per\s+)[\p{L}]+)*)/u.exec(passage.slice(match.index! + match[0].length))?.[1];
+  const from = parseUnit(old.unit, "bytes", true), found = parseUnit(unit, "bytes", true);
+  // Unspecified units and arbitrary prose after a number cannot disprove a
+  // match. Explicit physical or compound units can, including a change of scale.
+  if (!old.unit || !unit || !from || !found) return value === old.value;
+  const explicit = Object.keys(found.dims).some(name => !name.startsWith("#")) || /[ /]/u.test(unit);
+  if (!explicit) return value === old.value;
+  const dimensions = new Set([...Object.keys(from.dims), ...Object.keys(found.dims)]);
+  return [...dimensions].every(key => (from.dims[key] ?? 0) === (found.dims[key] ?? 0))
+    && equalValue(old.value * from.factor, value * found.factor);
+}
+
+/** A complete scalar member names its owner directly. In prose keep the exact
+ * token offset: a sentence may assert the same value about two different things. */
 export function designOccurrences(original: string, revised: string, edits: AnswerEdit[]): Occurrence[] {
   const rows = statements(revised);
   return editedFields(original, revised, edits).flatMap((fields, edit) => {
     if (!fields) return [];
     const old = scalar(fields.from);
-    if (!old?.unit) return [];
+    if (!old) return [];
     return rows.flatMap((passage, position) => {
-      const candidate = readback(passage);
-      if (candidate && scalar(candidate) || !quotesValue(passage, old.value, old.unit)) return [];
-      return [{ edit, position, quantity: fields.to.key, passage }];
+      const field = readback(passage);
+      if (field && scalar(field) && distinctOwner(field.key, fields.to.key)) return [];
+      return [...passage.matchAll(numericToken)].flatMap(match =>
+        sameRemovedScalar(passage, match, old)
+          ? [{ edit, position, offset: match.index!, token: match[0], quantity: fields.to.key, passage }] : []);
     });
   });
 }
 
-function ownerWords(passage: string): string[] {
-  return (passage.toLowerCase().match(/[\p{L}]+/gu) ?? [])
-    .filter(word => !["the", "a", "an", "of", "at", "in", "for", "on", "to", "per", "is"].includes(word))
-    .map(word => word.length > 4 ? word.replace(/(?:ing|ed|s)$/u, "") : word);
+/** Read ownership from the candidate itself. Only a complete duration or spacing
+ * assertion can bind an unlabelled value. Anaphora, subordinate clauses and
+ * additional values within the same predicate have no executable readback. */
+function occurrenceOwner(item: Occurrence): string | undefined {
+  let start = 0, end = item.passage.length;
+  for (const delimiter of item.passage.matchAll(/;\s*(?:and\s+)?|,?\s+and\s+(?=the\b)/giu)) {
+    if (delimiter.index! > item.offset) { end = delimiter.index!; break; }
+    start = delimiter.index! + delimiter[0].length;
+  }
+  const before = item.passage.slice(start, item.offset), after = item.passage.slice(item.offset + item.token.length, end);
+  const clause = assertion((before + "@" + after).trim());
+  const matches = /^(the [\p{L}-]+(?: [\p{L}-]+){0,3}) keeps ([\p{L}-]+) (?:for @\s+([\p{L}]+)|@\s+([\p{L}]+) apart)$/iu.exec(clause);
+  if (!matches || !distinctOwner(matches[1], item.quantity, matches[2])) return undefined;
+  const unit = parseUnit(matches[3] ?? matches[4], "bytes", true);
+  return unit?.dims.time === 1 && Object.keys(unit.dims).length === 1 ? matches[1] : undefined;
 }
 
-/** The disposition must identify this occurrence and quote a distinct subject
- * at the start of its assertion. A heading such as "Summary:" owns no value. */
 function closedOccurrences(raw: unknown, expected: Occurrence[]): boolean {
   if (raw === undefined) return expected.length === 0;
   if (!Array.isArray(raw) || raw.length !== expected.length) return false;
   return expected.every(item => {
-    const matches = raw.filter(row => row && row.edit === item.edit && row.position === item.position);
+    const matches = raw.filter(row => row && row.edit === item.edit && row.position === item.position && row.offset === item.offset);
     if (matches.length !== 1) return false;
-    const row = matches[0];
-    if (row.passage !== item.passage || row.quantity !== item.quantity || row.relation !== "different"
-      || typeof row.subject !== "string" || !row.subject.trim()) return false;
-    const clause = item.passage.replace(/^[^:.,;\n]{1,60}:\s*/u, "");
-    const owner = row.subject.trim();
-    if (!clause.startsWith(owner + " ") || !ownerWords(owner).length) return false;
-    const labels = new Set(ownerWords(item.quantity));
-    // An explicit mention of the changed field cannot be cleared by assigning
-    // another word from the same assertion as its subject.
-    return !ownerWords(clause).some(word => labels.has(word));
+    const row = matches[0], owner = occurrenceOwner(item);
+    return owner !== undefined && row.subject === owner && row.token === item.token
+      && row.passage === item.passage && row.quantity === item.quantity && row.relation === "different";
   });
 }
 
