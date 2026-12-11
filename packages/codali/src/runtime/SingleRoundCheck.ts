@@ -398,11 +398,15 @@ function distinctOwner(subject: string, quantity: string, object = ""): boolean 
 
 // A quantity can be written as a measure or as a hyphenated modifier.
 // Read its unit without normalizing the passage or moving the token offset.
-const followingUnit = /^\s*(?:\p{Dash}\s*)?([\p{L}%]+(?:(?:\s*\/\s*|\s+per\s+)[\p{L}]+)*)/u;
+const followingUnit = /^(?:\p{Dash}|\s*)([\p{L}%]+(?:(?:\s*\/\s*|\s+per\s+)[\p{L}]+)*)/u;
 
 function sameRemovedScalar(passage: string, match: RegExpMatchArray, old: { value: number; unit: string }): boolean {
   const value = Number(match[0].replace(/,/gu, ""));
-  const unit = followingUnit.exec(passage.slice(match.index! + match[0].length))?.[1];
+  const suffix = passage.slice(match.index! + match[0].length);
+  // An em dash can start a new clause even without spaces. Its wording
+  // cannot by itself rule out another occurrence of the exact old value.
+  if (value === old.value && /^[–—]/u.test(suffix)) return true;
+  const unit = followingUnit.exec(suffix)?.[1];
   const from = parseUnit(old.unit, "bytes", true), found = parseUnit(unit, "bytes", true);
   // Unspecified units and arbitrary prose after a number cannot disprove a
   // match. Explicit physical or compound units can, including a change of scale.

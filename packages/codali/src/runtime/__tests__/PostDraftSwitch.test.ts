@@ -695,6 +695,26 @@ test("a hyphenated interval needs its own disposition at the scaled value's offs
   }
 });
 
+test("a sentence dash cannot attach the next clause's unit to a stale value", async t => {
+  for (const separator of [" — ", "—", "— ", " —", "–"]) {
+    const passage = "The cold archive keeps logs for 900 seconds; measured in seconds, uploads recur every 900" + separator + "minutes would exceed the allowed delay.";
+    const original = draft.replace("Upload interval = 900 seconds.", passage);
+    const script = scripted([draftCheck], [edits(["Upload interval is 900 seconds", intervals[0]])], original);
+    const clean = JSON.parse(cleanCheck);
+    let offsets: number[] = [];
+    const { controller, events } = await fixture(t, { ...script.provider, generate: async request => {
+      if (!request.messages[0].content.startsWith("Check the draft's arithmetic and consistency after a scoped edit")) return script.provider.generate(request);
+      const { occurrences } = JSON.parse(request.messages[1].content) as { occurrences: { offset: number }[] };
+      offsets = occurrences.map(item => item.offset);
+      return reply(JSON.stringify({ ...clean, figures: clean.figures.slice(0, 1), editChecks: clean.editChecks.slice(0, 1),
+        occurrenceChecks: [{ ...occurrences[0], subject: "The cold archive", relation: "different" }] }));
+    } }, configWith({ postDraft: "single" }));
+    assert.equal((await controller.interact(prompt)).content, original);
+    assert.deepEqual(offsets, [passage.indexOf("900"), passage.lastIndexOf("900")]);
+    assert.ok(events.some(e => e.type === "consistency_answer_audit_rejected" && e.data.reason === "unresolved_occurrence"));
+  }
+});
+
 test("a rechecked sum needs the governing method for this result", async t => {
   const old = "Dispatch delay is 3 seconds.", corrected = "Dispatch delay is 5 seconds.";
   const first = "Receipt processing is 2 seconds.", second = "Label processing is 3 seconds.";
