@@ -10,7 +10,8 @@ import { setTimeout as delay } from "node:timers/promises";
 import { answerTestBundle, finalCodeRerun, unmatchedExecutedCode, type ExecutedAnswerCode, type TestRun } from "./AnswerVerification.js";
 import { betterHeld, definesCode, draftBeforeFailedCheck, firstDifference, heldCodeAnswer, languageOfPath, moduleBlocks, programRerun, requestAsksForCode, testRunNote, testRunSources, type ExecutedProgram, type HeldCode, type TestRunCounts } from "./CodeDeliverable.js";
 import { evidenceOutsideTranscript, evidenceReport, openResearchPoints, postDraftFindings, researchPacket, sameSearch, selectResearchEvidence, type ResearchPacket } from "./ResearchEvidence.js";
-import { ledgerGuidance, openItems, readPageKeys, requestedItems, researchLedger, unreadCitations, type ResearchAttempt } from "./ResearchEvidence.js";
+import { checkCitations, linkKey, linksIn, markUnretrievedLinks, refusedOpen, type ReadPage } from "./CitationCheck.js";
+import { ledgerGuidance, packetPages, openItems, readPageKeys, requestedItems, researchLedger, unreadCitations, type ResearchAttempt } from "./ResearchEvidence.js";
 import { retainRootCoverage } from "./PlanCoverage.js";
 import { SessionStore } from "../session/SessionStore.js";
 import { atomicWriteJson, withStateLock } from "../session/AtomicState.js";
@@ -294,24 +295,7 @@ export const rewriteDefect = (draft: string, response: { message: { content: str
   if (bounds.maxRatio !== undefined && content.length > draft.length * bounds.maxRatio) return "grew";
   return undefined;
 };
-const LINK_NOTE = " (link not opened in this session)";
-export const linkKey = (value: string): string => {
-  try { const url = new URL(value); return `${url.host.toLowerCase().replace(/^www\./, "")}${url.pathname.replace(/\/+$/, "")}${url.search}`; }
-  catch { return value.trim().toLowerCase(); }
-};
-export const linksIn = (text: string): string[] => (text.match(/https?:\/\/[^\s<>()\[\]"'`\\]+/g) ?? []).map(url => url.replace(/[.,;:!?*]+$/, ""));
-/** A link that appears in nothing this investigation retrieved was written from
- * memory. Reviewers found most such links dead, so each is labelled once. */
-export const markUnretrievedLinks = (answer: string, retrieved: ReadonlySet<string>): { answer: string; unretrieved: string[] } => {
-  const unretrieved: string[] = [];
-  const marked = answer.replace(/(\[[^\]\n]*\]\()?(https?:\/\/[^\s<>()\[\]"'`\\]+)(\))?/g, (whole: string, open: string | undefined, raw: string, close: string | undefined) => {
-    const url = raw.replace(/[.,;:!?*]+$/, ""), trailing = raw.slice(url.length);
-    if (retrieved.has(linkKey(url)) || unretrieved.includes(url)) return whole;
-    unretrieved.push(url);
-    return open && close ? `${whole}${LINK_NOTE}` : `${open ?? ""}${url}${LINK_NOTE}${trailing}${close ?? ""}`;
-  });
-  return { answer: marked, unretrieved };
-};
+export { linkKey, linksIn, markUnretrievedLinks };
 /** Cycle 8: a status ("merged: Yes") reasoned from boilerplate, meeting dates
  * written as "conventionally" held, and documents named in an index listing but
  * never opened were stated as findings. */
@@ -2898,6 +2882,12 @@ export class SessionController {
     const calculationEvidence: Array<{ tool: string; args: unknown; result: string }> = [];
     // Every link the investigation requested or received, in any tool result.
     const retrievedLinks = new Set<string>();
+    // For the citation check: the pages whose text arrived, and the addresses that were requested and refused.
+    const readPages: ReadPage[] = [], refusedLinks = new Set<string>();
+    const notePages = (packets: ResearchPacket[]) => {
+      for (const page of packets.flatMap(packetPages)) if (page.passage.trim()) readPages.push({ url: page.source, text: page.passage });
+      if (readPages.length > 1500) readPages.splice(0, readPages.length - 1500);
+    };
     // Long reasoned answers have no source passages or receipts to audit against,
     // so the failures left are contradictions inside the answer itself.
     const longProse = (decision: InteractionDecision): boolean => decision.output?.format !== "json" && decision.reply.replace(/```[\s\S]*?```/g, "").length >= 3000;
@@ -3166,9 +3156,9 @@ export class SessionController {
       return text === decision.reply ? decision : { ...decision, reply: text };
     };
     const citationCheck = async (decision: InteractionDecision): Promise<InteractionDecision> => {
-      const result = markUnretrievedLinks(decision.reply, retrievedLinks);
-      await this.emit("citation_check", { links: linksIn(decision.reply).length, unretrieved: result.unretrieved.length }, false);
-      const reply = result.unretrieved.length ? result.answer : decision.reply;
+      const result = checkCitations(decision.reply, { retrieved: retrievedLinks, pages: readPages, failed: refusedLinks });
+      await this.emit("citation_check", { links: linksIn(decision.reply).length, unretrieved: result.unretrieved.length, repaired: result.repaired.length }, false);
+      const reply = result.answer;
       // The item ledger is recorded for diagnosis only. A list of "points this
       // answer does not settle" was once appended from it; it contradicted the
       // answer body or named fragments of the instructions (cycles 9-10: 0 of
@@ -3334,6 +3324,7 @@ export class SessionController {
     const continued = this.continuation; this.continuation = undefined;
     if (continued) {
       researchEvidence.push(...continued.evidence);
+      notePages(continued.evidence);
       for (const key of continued.evidence.flatMap(readPageKeys)) readKeys.add(key);
       if (continued.draft) heldDraft = { mode: "answer", reply: continued.draft, prepared: "", tools: "none", output: unconstrainedOutput() };
       const sources = [...new Set(continued.evidence.map(packet => packet.source).filter(source => /^https?:/.test(source)))];
@@ -3930,15 +3921,18 @@ export class SessionController {
           else if (typeof args.url === "string" && args.url.trim()) researchAttempts.push({ url: args.url.trim().slice(0, 500) });
           if (researchAttempts.length > 400) researchAttempts.splice(0, researchAttempts.length - 400);
         }
+        if (researchTool && typeof argsObject(request.args).url === "string" && (!result.ok || refusedOpen(result.output))) refusedLinks.add(linkKey(String(argsObject(request.args).url)));
         if (result.ok && researchTool) {
           const packet = researchPacket(request.name as string, request.args, source);
           if (packet) {
             researchEvidence.push(packet);
             for (const key of readPageKeys(packet)) readKeys.add(key);
+            notePages([packet]);
             // Durable, so a turn cut off by a crash or a host restart can be continued from it.
             await this.emit("research_evidence", { interactionId: this.interactionId, packet });
           }
-          for (const link of linksIn(`${JSON.stringify(request.args ?? {})}\n${result.output}`)) retrievedLinks.add(linkKey(link));
+          // An address that was requested and refused (an error status) was not retrieved by that call.
+          if (!refusedOpen(result.output)) for (const link of linksIn(`${JSON.stringify(request.args ?? {})}\n${result.output}`)) retrievedLinks.add(linkKey(link));
           if (researchEvidence.length > 128) researchEvidence.splice(0, researchEvidence.length, ...selectResearchEvidence(researchEvidence, prompt, "", 100000));
         }
         // A small JSON response (notably a paged browser snapshot) already has

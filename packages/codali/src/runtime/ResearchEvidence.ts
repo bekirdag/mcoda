@@ -1,3 +1,4 @@
+import { linkKey } from "./CitationCheck.js";
 export interface ResearchPacket { source: string; passage: string; tool: string; query?: string; httpStatus?: number; sectionContext?: string[];
   snapshotId?: string; offset?: number; nextOffset?: number | null; totalChars?: number; }
 
@@ -25,10 +26,7 @@ export function researchPacket(tool: string, input: unknown, output: string): Re
 }
 
 /** A page's identity across link spellings (scheme, www., trailing slash, fragment). */
-const sourceKey = (value: string): string => {
-  try { const url = new URL(value); return `${url.host.toLowerCase().replace(/^www\./u, "")}${url.pathname.replace(/\/+$/u, "")}${url.search}`; }
-  catch { return value.trim().toLowerCase(); }
-};
+const sourceKey = linkKey;
 const squash = (text: string): string => text.toLowerCase().replace(/[‘’]/gu, "'").replace(/[“”]/gu, '"').replace(/[‐-―−]/gu, "-").replace(/\s+/gu, " ");
 
 /** Exact quotes and specific figures/identifiers in a draft: the claims an
