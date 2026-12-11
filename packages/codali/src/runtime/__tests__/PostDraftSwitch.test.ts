@@ -443,3 +443,17 @@ test("a turn deadline during the scoped recheck delivers the completed design dr
   assert.equal(checks, 2);
   assert.equal(events.find(event => event.type === "design_draft_delivered")?.data.reason, "turn_time_limit");
 });
+
+test("stipulated edits bind the entire assertion with its original subject and polarity", async t => {
+  for (const [before, find, replace, basis, accepted] of [
+    ["Key rotation is every 24 hours.", "every 24 hours", "every 12 hours", "Inspect the label printer every 12 hours.", false],
+    ["Staff should describe power interruptions to customers.", "describe power interruptions to customers", "promise uninterrupted power to customers", "Under no circumstances promise uninterrupted power to customers.", false],
+    ["Archive key interval is 24 hours.", "24 hours", "12 hours", "Archive key interval is 12 hours.", true],
+  ] as const) {
+    const initial = draft + "\n" + before;
+    const report = JSON.stringify({ figures: [], conflicts: [], editChecks: reviewed([replace], basis) });
+    const script = scripted([draftCheck, report], [edits([find, replace])], initial);
+    const { controller } = await fixture(t, script.provider, configWith({ postDraft: "single" }));
+    assert.equal((await controller.interact(prompt + " " + basis)).content, accepted ? initial.replace(find, replace) : initial);
+  }
+});

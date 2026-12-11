@@ -96,16 +96,40 @@ export function completeSingleExtraction(raw: string): boolean {
   return !!data && Array.isArray(data.figures) && Array.isArray(data.conflicts);
 }
 
+/** Independent assertions must include the surrounding sentence or complete JSON member.
+ * A schedule fragment or affirmative phrase inside a prohibition is not an assertion. */
+function statements(text: string): string[] {
+  return text.split(/(?<=[.!?])(?:\s+|$)|\n+/u).map(part => part.trim()).filter(Boolean);
+}
+const identity = (text: string): string => text.toLowerCase().replace(/^the\s+/u, "").replace(/[\s_-]+/gu, " ").trim();
+const assertion = (text: string): string => text.trim().replace(/[.!?]$/u, "");
+interface Readback { key: string; value: string; text: string }
+function readback(text: string): Readback | undefined {
+  const match = /^([\p{L}][\p{L}0-9 _-]*?)(?:\s+is\s+|\s*=\s*|:\s+)([^:;\n]+)$/u.exec(assertion(text));
+  if (!match) return undefined;
+  return { key: identity(match[1]), value: match[2].trim(), text };
+}
+function surrounding(text: string, part: string): string | undefined {
+  const found = statements(text).filter(statement => statement.includes(part));
+  return found.length === 1 ? found[0] : undefined;
+}
+function stipulated(original: string, revised: string, edit: AnswerEdit, request: string, basis: string): boolean {
+  const old = surrounding(original, edit.find), next = surrounding(revised, edit.replace);
+  if (!old || !next || !statements(request).some(s => assertion(s) === assertion(next) && assertion(s) === assertion(basis))) return false;
+  const from = readback(old), to = readback(next);
+  return !!from && !!to && from.key === to.key && old.replace(edit.find, edit.replace) === next;
+}
+
 const wordsWithNumberSlots = (text: string): string => text.replace(numericToken, "#").replace(/\s+/gu, " ").trim();
 
 /** Check each changed clause. A recalculation can support a numeric replacement
  * within the same statement. A different assertion needs a quoted basis. */
-function unsupportedClause(edit: AnswerEdit, basis: string): boolean {
+function unsupportedClause(edit: AnswerEdit): boolean {
   const clauses = (text: string) => text.split(/(?:[;\n]+|(?<=[.!?])\s+|\s+(?:and|but|so|therefore)\s+)/iu).map(part => part.trim()).filter(Boolean);
   const original = clauses(edit.find), replacement = clauses(edit.replace);
   if (replacement.length < original.length) return true;
   return replacement.some((clause, index) => {
-    if (basis.includes(clause) || clause === original[index]) return false;
+    if (clause === original[index]) return false;
     return !original[index] || !numberValues(clause).length || wordsWithNumberSlots(original[index]) !== wordsWithNumberSlots(clause);
   });
 }
@@ -129,7 +153,8 @@ export function singleRevisionDefect(raw: string, fresh: AnswerCheck, request: s
     const fromRequest = request.includes(row.basis);
     if (!fromRequest && (!original.includes(row.basis) || !revised.includes(row.basis)
       || edits.some(change => change.find.includes(row.basis) || change.replace.includes(row.basis)))) return "unanchored_basis";
-    if (unsupportedClause(edit, row.basis)) return "unsupported_changed_claim";
+    const given = stipulated(original, revised, edit, request, row.basis);
+    if (!given && unsupportedClause(edit)) return "unsupported_changed_claim";
     for (const claim of row.dependents) {
       if (typeof claim !== "string" || claim.trim().length < 4 || !revised.includes(claim)) return "unchecked_dependency";
       if (numberValues(claim).length && !checked.some(f => f.claim.includes(claim) || claim.includes(f.claim))
@@ -141,7 +166,7 @@ export function singleRevisionDefect(raw: string, fresh: AnswerCheck, request: s
     const tokens = [...replacement.matchAll(numericToken)];
     for (const token of tokens) {
       const value = Number(token[0].replace(/,/gu, ""));
-      if (fromRequest && row.basis.includes(replacement)) continue;
+      if (given) continue;
       const covered = checked.some(figure => {
         if (figure.stated !== value || revised.indexOf(figure.claim) !== revised.lastIndexOf(figure.claim)) return false;
         if (figure.claim.includes(replacement)) return true;
