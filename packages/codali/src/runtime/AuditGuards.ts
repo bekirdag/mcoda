@@ -64,8 +64,8 @@ const overlaps = (a: string, b: string): boolean => {
 /** Why an edit must be refused: it removes a protected value from the passage
  * it replaces. With `scope`, a figure is protected only in its own passage: the
  * edit must touch the claim that states it. The same number elsewhere is
- * another quantity (in cycle 9 a confirmed "12.5x shortfall" refused the
- * correction of a staffing row that also read 12.5). A claim that cannot be
+ * another quantity. A confirmed count of shelves, for example, does not
+ * protect a delivery interval with the same value. A claim that cannot be
  * found in the text is protected by value, as without `scope`. */
 export const editChangesProtected = (edit: AnswerEdit, guarded: FigureResult[], scope?: { text: string }): string | undefined => {
   const before = numberValues(edit.find), after = numberValues(edit.replace);
@@ -197,8 +197,8 @@ export const conflictingEdits = (after: AnswerCheck, previousText: string, edits
  * reads a figure in text an edit wrote, the edit put one of that claim's
  * numbers there, and the calculator either disagrees with it beyond
  * extraction noise or could not evaluate it at all. Matched by passage, so a
- * number written with a magnitude word is found (in cycle 9 an edit's
- * "27.0 M readings" was flagged at 27,000,000 and matched no edit by value).
+ * number written with a magnitude word can be linked to its source passage
+ * even when the extractor reports the expanded count.
  * Unlike introducedFailures this does not ask whether the old value was worse:
  * it is for a single audit round, where nothing later can settle the figure. */
 export const unsupportedEdits = (after: AnswerCheck, previousText: string, edits: AnswerEdit[]): AnswerEdit[] => {
